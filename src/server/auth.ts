@@ -134,11 +134,24 @@ const loginIpLimiter = createRateLimiter({ windowMs: AUTH_WINDOW_MS, max: 30 });
 const loginFailLimiter = createRateLimiter({ windowMs: AUTH_WINDOW_MS, max: 8 });
 const registerIpLimiter = createRateLimiter({ windowMs: 60 * 60 * 1000, max: 10 });
 
+function supabaseBearer(key: string): Record<string, string> {
+  return key.startsWith('eyJ') ? { Authorization: `Bearer ${key}` } : {};
+}
+
 function getSupabaseConfig(): { url: string; key: string } | null {
   const url = (process.env.SUPABASE_URL || '').trim().replace(/\/$/, '');
   const key = (process.env.SUPABASE_SERVICE_KEY || '').trim();
   if (!url || !key) return null;
   return { url, key };
+}
+
+async function logSupabaseFailure(action: string, res: { status: number; text(): Promise<string> }): Promise<void> {
+  let detail = '';
+  try {
+    detail = (await res.text()).slice(0, 300);
+  } catch {
+  }
+  console.error(`[PredictX Auth] Supabase ${action} failed: HTTP ${res.status} ${detail}`);
 }
 
 async function supabaseFindUserByEmail(email: string): Promise<ServerUserRecord | null> {
@@ -151,12 +164,15 @@ async function supabaseFindUserByEmail(email: string): Promise<ServerUserRecord 
         signal: AbortSignal.timeout(4000),
         headers: {
           apikey: cfg.key,
-          Authorization: `Bearer ${cfg.key}`,
+          ...supabaseBearer(cfg.key),
           'Content-Type': 'application/json',
         },
       }
     );
-    if (!res.ok) return null;
+    if (!res.ok) {
+      await logSupabaseFailure('user lookup', res);
+      return null;
+    }
     const rows = (await res.json()) as any[];
     const row = Array.isArray(rows) ? rows[0] : null;
     if (!row || !row.email || !row.password_hash || !row.password_salt) return null;
@@ -187,15 +203,19 @@ async function supabaseFindUserByUsername(username: string): Promise<boolean> {
         signal: AbortSignal.timeout(4000),
         headers: {
           apikey: cfg.key,
-          Authorization: `Bearer ${cfg.key}`,
+          ...supabaseBearer(cfg.key),
           'Content-Type': 'application/json',
         },
       }
     );
-    if (!res.ok) return false;
+    if (!res.ok) {
+      await logSupabaseFailure('username lookup', res);
+      return false;
+    }
     const rows = (await res.json()) as any[];
     return Array.isArray(rows) && rows.length > 0;
-  } catch {
+  } catch (err) {
+    console.error('[PredictX Auth] Supabase username lookup error:', (err as Error)?.message);
     return false;
   }
 }
@@ -204,12 +224,12 @@ async function supabaseUpsertUser(user: ServerUserRecord): Promise<void> {
   const cfg = getSupabaseConfig();
   if (!cfg || !user.passwordHash || !user.passwordSalt) return;
   try {
-    await fetch(`${cfg.url}/rest/v1/auth_users?on_conflict=email`, {
+    const res = await fetch(`${cfg.url}/rest/v1/auth_users?on_conflict=email`, {
       method: 'POST',
       signal: AbortSignal.timeout(4000),
       headers: {
         apikey: cfg.key,
-        Authorization: `Bearer ${cfg.key}`,
+        ...supabaseBearer(cfg.key),
         'Content-Type': 'application/json',
         Prefer: 'resolution=merge-duplicates,return=minimal',
       },
@@ -226,7 +246,9 @@ async function supabaseUpsertUser(user: ServerUserRecord): Promise<void> {
         logins: (user.logins || []).slice(0, 20),
       }),
     });
-  } catch {
+    if (!res.ok) await logSupabaseFailure('user save', res);
+  } catch (err) {
+    console.error('[PredictX Auth] Supabase user save error:', (err as Error)?.message);
   }
 }
 

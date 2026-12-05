@@ -18,7 +18,7 @@ async function db(path: string, init: RequestInit = {}) {
     signal: AbortSignal.timeout(8000),
     headers: {
       apikey: key,
-      Authorization: `Bearer ${key}`,
+      ...(key.startsWith('eyJ') ? { Authorization: `Bearer ${key}` } : {}), // sb_secret_ keys are not JWTs: apikey header only
       'Content-Type': 'application/json',
       ...(init.headers || {}),
     },
