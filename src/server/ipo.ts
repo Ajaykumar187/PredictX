@@ -57,6 +57,20 @@ export const stripTags = (h: string) =>
 const nums = (t: string): number[] =>
   (t.replace(/,/g, '').match(/-?\d+(?:\.\d+)?/g) || []).map(Number);
 
+const firstPositiveNum = (t: string): number | null => {
+  const list = nums(t);
+  return list.length > 0 && Number.isFinite(list[0]) && list[0] > 0 ? list[0] : null;
+};
+
+const firstNonNegativeNum = (t: string): number | null => {
+  const clean = t.trim();
+  if (!clean || clean === '-' || clean === '--' || /^n\/?a$/i.test(clean)) return null;
+  const match = clean.replace(/,/g, '').match(/^\s*(\d+(?:\.\d+)?)/);
+  if (!match) return null;
+  const val = Number(match[1]);
+  return Number.isFinite(val) && val >= 0 ? val : null;
+};
+
 const cleanIpoName = (raw: string): string =>
   raw
     .replace(/\[email protected\][^\s]*/gi, '')
@@ -86,6 +100,12 @@ const isCleanDateString = (val: string): boolean => {
   if (/^(mainboard|sme|nse sme|bse sme)$/i.test(t)) return false;
   return /\d/.test(t);
 };
+
+const cleanDateCell = (raw: string): string =>
+  stripTags(raw)
+    .replace(/\s*GMP\s*:.*$/i, '')
+    .replace(/\s*\([^)]*\)\s*$/g, '')
+    .trim();
 
 const MONTH_INDEX: Record<string, number> = {
   jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5,
@@ -359,20 +379,66 @@ export async function timedFetch(url: string, init: any = {}, ms = 7000) {
   }
 }
 
-const internalFilingPathBySlug = new Map<string, string>();
-const internalFilingPathByNorm = new Map<string, string>();
+const primaryDetailUrlBySlug = new Map<string, string>();
+const primaryDetailUrlByNorm = new Map<string, string>();
+
+const secondaryFilingPathBySlug = new Map<string, string>();
+const secondaryFilingPathByNorm = new Map<string, string>();
+
+function toCanonicalPrimaryDetailUrl(rawHref: string): string | null {
+  const trimmed = rawHref.trim();
+  if (!trimmed) return null;
+  const full = trimmed.startsWith('http')
+    ? trimmed
+    : `https://www.investorgain.com${trimmed.startsWith('/') ? '' : '/'}${trimmed}`;
+  return full.replace(/\/(gmp|subscription|allotment|listing)\//i, '/ipo/');
+}
+
+function registerPrimaryDetailUrl(name: string, slug: string, rawHref: string): void {
+  const canonical = toCanonicalPrimaryDetailUrl(rawHref);
+  if (!canonical) return;
+  primaryDetailUrlBySlug.set(slug.toLowerCase(), canonical);
+  const norm = normIpoName(name);
+  if (norm) primaryDetailUrlByNorm.set(norm, canonical);
+}
+
+export function getInternalPrimaryDetailUrl(slugOrName?: string): string | null {
+  if (!slugOrName) return null;
+  const trimmed = slugOrName.trim();
+  if (!trimmed) return null;
+  const bySlug = primaryDetailUrlBySlug.get(trimmed.toLowerCase());
+  if (bySlug) return bySlug;
+  const norm = normIpoName(trimmed);
+  if (!norm) return null;
+  const exact = primaryDetailUrlByNorm.get(norm);
+  if (exact) return exact;
+  for (const [k, url] of primaryDetailUrlByNorm.entries()) {
+    const minLen = Math.min(k.length, norm.length);
+    if (minLen >= 6 && (k.includes(norm) || norm.includes(k))) {
+      return url;
+    }
+  }
+  return null;
+}
+
+function registerSecondaryFilingPath(name: string, slug: string, path: string): void {
+  if (!path || !path.startsWith('/ipo/')) return;
+  secondaryFilingPathBySlug.set(slug.toLowerCase(), path);
+  const norm = normIpoName(name);
+  if (norm) secondaryFilingPathByNorm.set(norm, path);
+}
 
 export function getInternalIpoFilingPath(slugOrName?: string): string | null {
   if (!slugOrName) return null;
   const trimmed = slugOrName.trim();
   if (!trimmed) return null;
-  const bySlug = internalFilingPathBySlug.get(trimmed.toLowerCase());
+  const bySlug = secondaryFilingPathBySlug.get(trimmed.toLowerCase());
   if (bySlug) return bySlug;
   const norm = normIpoName(trimmed);
   if (!norm) return null;
-  const exact = internalFilingPathByNorm.get(norm);
+  const exact = secondaryFilingPathByNorm.get(norm);
   if (exact) return exact;
-  for (const [k, path] of internalFilingPathByNorm.entries()) {
+  for (const [k, path] of secondaryFilingPathByNorm.entries()) {
     const minLen = Math.min(k.length, norm.length);
     if (minLen >= 6 && (k.includes(norm) || norm.includes(k))) {
       return path;
@@ -381,11 +447,186 @@ export function getInternalIpoFilingPath(slugOrName?: string): string | null {
   return null;
 }
 
-function registerFilingPath(name: string, slug: string, path: string): void {
-  if (!path || !path.startsWith('/ipo/')) return;
-  internalFilingPathBySlug.set(slug.toLowerCase(), path);
-  const norm = normIpoName(name);
-  if (norm) internalFilingPathByNorm.set(norm, path);
+async function fromPrimaryIpoFeed(): Promise<LiveIPO[]> {
+  const res = await timedFetch('https://www.investorgain.com/report/live-ipo-gmp/331/', {
+    headers: { 'Referer': 'https://www.investorgain.com/' },
+  }, 8000);
+  if (!res.ok) throw new Error(`primary-feed: HTTP ${res.status}`);
+  const html = await res.text();
+
+  const rowMatches = html.match(/<tr[^>]*>[\s\S]*?<\/tr>/gi) || [];
+  const list: LiveIPO[] = [];
+  const nowUtc = Date.now();
+
+  for (const tr of rowMatches) {
+    if (tr.includes('<th')) continue;
+    const cells = tr.match(/<td[^>]*>[\s\S]*?<\/td>/gi) || [];
+    if (cells.length < 7) continue;
+
+    const nameCell = cells[0] || '';
+    const linkMatch = nameCell.match(/<a[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/i);
+    const rawHref = linkMatch ? linkMatch[1] : '';
+    const rawLinkText = linkMatch ? stripTags(linkMatch[2]) : stripTags(nameCell);
+    const name = cleanIpoName(rawLinkText);
+    if (!name || name.length < 2 || /^name$/i.test(name)) continue;
+
+    const cellTextFull = stripTags(nameCell);
+    const subText = cells[3] ? stripTags(cells[3]) : '';
+    const priceText = cells[4] ? stripTags(cells[4]) : '';
+    const sizeText = cells[5] ? stripTags(cells[5]) : '';
+    const lotText = cells[6] ? stripTags(cells[6]) : '';
+    const openDate = cells[7] ? cleanDateCell(cells[7]) : '';
+    const closeDate = cells[8] ? cleanDateCell(cells[8]) : '';
+    const listingDate = cells[10] ? cleanDateCell(cells[10]) : '';
+    const anchorCell = cells[12] ? stripTags(cells[12]) : '';
+
+    const priceNums = nums(priceText).filter((n) => n > 0);
+    const priceHigh = priceNums.length > 0 ? priceNums[priceNums.length - 1] : null;
+    const priceLow = priceNums.length > 1 ? priceNums[0] : priceHigh;
+
+    const issueSizeCr = firstPositiveNum(sizeText);
+    const lotRaw = firstPositiveNum(lotText);
+    const lotSize = lotRaw != null && lotRaw >= 1 && lotRaw < 100000 ? Math.round(lotRaw) : null;
+    const subscriptionX = firstNonNegativeNum(subText);
+
+    const hasAnchorBook =
+      /✅|yes|anchor/i.test(anchorCell) ||
+      /badge-success|text-success|fa-check/i.test(cells[12] || '');
+
+    let status: LiveIPO['status'] = 'Unknown';
+    if (/\bO\s*$/.test(cellTextFull) || /status-open|badge-open|open/i.test(nameCell)) {
+      status = 'Open';
+    } else if (/\bU\s*$/.test(cellTextFull) || /upcoming/i.test(nameCell)) {
+      status = 'Upcoming';
+    } else if (/\bL\s*$/.test(cellTextFull) || /listed/i.test(nameCell)) {
+      status = 'Listed';
+    } else if (/\bC\s*$/.test(cellTextFull) || /closed/i.test(nameCell)) {
+      status = 'Closed';
+    }
+
+    // Refine status using actual open / close / listing dates when available
+    const openDt = parseShortDate(openDate);
+    const closeDt = parseShortDate(closeDate);
+    const listDt = parseShortDate(listingDate);
+    if (status === 'Unknown') {
+      if (listDt && listDt.getTime() <= nowUtc) status = 'Listed';
+      else if (openDt && closeDt) {
+        if (nowUtc < openDt.getTime()) status = 'Upcoming';
+        else if (nowUtc <= closeDt.getTime() + 86_400_000) status = 'Open';
+        else status = 'Closed';
+      }
+    } else if (status === 'Closed' && listDt && listDt.getTime() <= nowUtc) {
+      status = 'Listed';
+    }
+
+    const category = detectCategory(`${rawLinkText} ${cellTextFull}`, issueSizeCr);
+    const dates =
+      isCleanDateString(openDate) && isCleanDateString(closeDate)
+        ? `${openDate} - ${closeDate}`
+        : isCleanDateString(openDate)
+          ? openDate
+          : isCleanDateString(closeDate)
+            ? closeDate
+            : 'TBA';
+
+    const ipo = finalizeIpo({
+      name,
+      status,
+      category,
+      hasAnchorBook,
+      priceLow,
+      priceHigh,
+      issueSizeCr,
+      lotSize,
+      dates,
+      openDate: isCleanDateString(openDate) ? openDate : undefined,
+      closeDate: isCleanDateString(closeDate) ? closeDate : undefined,
+      listingDate: isCleanDateString(listingDate) ? listingDate : undefined,
+      subscriptionX,
+      qibSubX: null,
+      niiSubX: null,
+      retailSubX: null,
+      sources: ['PredictX Live Feed'],
+    });
+
+    if (rawHref) {
+      registerPrimaryDetailUrl(ipo.name, ipo.slug, rawHref);
+    }
+    list.push(ipo);
+  }
+
+  if (list.length === 0) throw new Error('primary-feed: no rows parsed');
+  return list;
+}
+
+async function fromPrimarySubscriptionFeed(): Promise<LiveIPO[]> {
+  const res = await timedFetch('https://www.investorgain.com/report/ipo-subscription-live/333/', {
+    headers: { 'Referer': 'https://www.investorgain.com/' },
+  }, 8000);
+  if (!res.ok) throw new Error(`primary-sub: HTTP ${res.status}`);
+  const html = await res.text();
+
+  const rowMatches = html.match(/<tr[^>]*>[\s\S]*?<\/tr>/gi) || [];
+  const list: LiveIPO[] = [];
+
+  for (const tr of rowMatches) {
+    if (tr.includes('<th')) continue;
+    const cells = tr.match(/<td[^>]*>[\s\S]*?<\/td>/gi) || [];
+    if (cells.length < 7) continue;
+
+    const nameCell = cells[0] || '';
+    const linkMatch = nameCell.match(/<a[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/i);
+    const rawHref = linkMatch ? linkMatch[1] : '';
+    const rawName = linkMatch ? stripTags(linkMatch[2]) : stripTags(nameCell);
+    const name = cleanIpoName(rawName);
+    if (!name || name.length < 2 || /^name$/i.test(name)) continue;
+
+    const totalSub = firstNonNegativeNum(stripTags(cells[1] || ''));
+    const qibSub = firstNonNegativeNum(stripTags(cells[2] || ''));
+    const niiSub = firstNonNegativeNum(stripTags(cells[5] || ''));
+    const retailSub = firstNonNegativeNum(stripTags(cells[6] || ''));
+    const hasAnchorBook = /✅|yes/i.test(stripTags(cells[7] || '')) || /fa-check|text-success/i.test(cells[7] || '');
+    const issueSizeCr = cells[8] ? firstPositiveNum(stripTags(cells[8])) : null;
+    const priceNums = cells[9] ? nums(stripTags(cells[9])).filter((n) => n > 0) : [];
+    const priceHigh = priceNums.length > 0 ? priceNums[priceNums.length - 1] : null;
+    const priceLow = priceNums.length > 1 ? priceNums[0] : priceHigh;
+    const closeDateRaw = cells[11] ? cleanDateCell(cells[11]) : '';
+
+    const fullCellText = stripTags(nameCell);
+    let status: LiveIPO['status'] = 'Unknown';
+    if (/\bO\s*$/.test(fullCellText)) status = 'Open';
+    else if (/\bC\s*$/.test(fullCellText)) status = 'Closed';
+    else if (/\bL\s*$/.test(fullCellText)) status = 'Listed';
+    else if (/\bU\s*$/.test(fullCellText)) status = 'Upcoming';
+
+    const category = detectCategory(`${rawName} ${fullCellText}`, issueSizeCr);
+
+    const ipo = finalizeIpo({
+      name,
+      status,
+      category,
+      hasAnchorBook,
+      priceLow,
+      priceHigh,
+      issueSizeCr,
+      lotSize: null,
+      dates: isCleanDateString(closeDateRaw) ? `Closes ${closeDateRaw}` : '',
+      closeDate: isCleanDateString(closeDateRaw) ? closeDateRaw : undefined,
+      subscriptionX: totalSub,
+      qibSubX: qibSub,
+      niiSubX: niiSub,
+      retailSubX: retailSub,
+      sources: ['Live Subscription Book'],
+    });
+
+    if (rawHref) {
+      registerPrimaryDetailUrl(ipo.name, ipo.slug, rawHref);
+    }
+    list.push(ipo);
+  }
+
+  if (list.length === 0) throw new Error('primary-sub: no rows parsed');
+  return list;
 }
 
 function parseCalendarDateRange(raw: string): { dates: string; openDate?: string; closeDate?: string } {
@@ -421,100 +662,13 @@ function parseCalendarDateRange(raw: string): { dates: string; openDate?: string
   return { dates: cleaned };
 }
 
-interface QuickFilingEnrichment {
-  issueSizeCr: number | null;
-  lotSize: number | null;
-  hasAnchorBook: boolean;
-  subscriptionX: number | null;
-  qibSubX: number | null;
-  niiSubX: number | null;
-  retailSubX: number | null;
-}
-
-async function fetchQuickFilingMetrics(path: string): Promise<QuickFilingEnrichment | null> {
-  try {
-    const res = await timedFetch(`https://zerodha.com${path}`, {}, 5500);
-    if (!res.ok) return null;
-    const html = await res.text();
-    const text = stripTags(html);
-
-    let lotSize: number | null = null;
-    const lotMatch = text.match(/Lot size\s+(\d[\d,]*)/i);
-    if (lotMatch) {
-      const n = Number(lotMatch[1].replace(/,/g, ''));
-      if (Number.isFinite(n) && n > 0 && n < 100000) lotSize = n;
-    }
-
-    let issueSizeCr: number | null = null;
-    const totalIssueMatch = text.match(/Total issue size\s+([\d,.]+)/i);
-    const quickSizeMatch = text.match(/Issue size\s+([\d,.]+)\s*cr/i);
-    const rawSize = totalIssueMatch?.[1] || quickSizeMatch?.[1];
-    if (rawSize) {
-      const n = Number(rawSize.replace(/,/g, ''));
-      if (Number.isFinite(n) && n > 0) issueSizeCr = n;
-    }
-
-    const hasAnchorBook = /Anchor Investor Details/i.test(text) && !/Anchor Investor Details\s+No anchor/i.test(text);
-
-    let qibSubX: number | null = null;
-    let niiSubX: number | null = null;
-    let retailSubX: number | null = null;
-    let subscriptionX: number | null = null;
-
-    const tables = html.match(/<table[^>]*>[\s\S]*?<\/table>/gi) || [];
-    for (const tbl of tables) {
-      if (!/Subscription/i.test(tbl)) continue;
-      const trs = tbl.match(/<tr[^>]*>[\s\S]*?<\/tr>/gi) || [];
-      let totalReserved = 0;
-      let totalApplied = 0;
-      for (const tr of trs) {
-        if (tr.includes('<th')) continue;
-        const cells = (tr.match(/<td[^>]*>[\s\S]*?<\/td>/gi) || []).map(stripTags);
-        if (cells.length < 4) continue;
-        const cat = cells[0].toLowerCase();
-        const reserved = Number((cells[1] || '').replace(/,/g, ''));
-        const applied = Number((cells[2] || '').replace(/,/g, ''));
-        const subMatch = (cells[3] || '').replace(/,/g, '').match(/(\d+(?:\.\d+)?)\s*x/i);
-        const subVal = subMatch ? Number(subMatch[1]) : null;
-        if (cat.includes('total')) {
-          if (subVal != null) subscriptionX = subVal;
-          continue;
-        }
-        if (Number.isFinite(reserved) && reserved > 0) totalReserved += reserved;
-        if (Number.isFinite(applied) && applied >= 0) totalApplied += applied;
-        if (subVal != null) {
-          if (cat.includes('institutional') || cat.includes('qib')) qibSubX = subVal;
-          else if (cat.includes('nii') || cat.includes('hni')) niiSubX = subVal;
-          else if (cat.includes('retail')) retailSubX = subVal;
-        }
-      }
-      if (subscriptionX == null && totalReserved > 0 && totalApplied > 0) {
-        subscriptionX = Number((totalApplied / totalReserved).toFixed(2));
-      }
-    }
-
-    return {
-      issueSizeCr,
-      lotSize,
-      hasAnchorBook,
-      subscriptionX,
-      qibSubX,
-      niiSubX,
-      retailSubX,
-    };
-  } catch {
-    return null;
-  }
-}
-
-export async function fromExchangeCalendar(): Promise<LiveIPO[]> {
-  const res = await timedFetch('https://zerodha.com/ipo/', {}, 7500);
+async function fromExchangeCalendar(): Promise<LiveIPO[]> {
+  const res = await timedFetch('https://zerodha.com/ipo/', {}, 7000);
   if (!res.ok) throw new Error(`exchange-calendar: HTTP ${res.status}`);
   const html = await res.text();
 
   const tables = [...html.matchAll(/<table[^>]*>([\s\S]*?)<\/table>/gi)];
   const list: LiveIPO[] = [];
-  const enrichTargets: Array<{ ipo: LiveIPO; path: string }> = [];
   const nowUtc = Date.now();
 
   for (const tblMatch of tables) {
@@ -579,7 +733,7 @@ export async function fromExchangeCalendar(): Promise<LiveIPO[]> {
         symbol,
         status,
         category,
-        hasAnchorBook: category === 'Mainboard' && status !== 'Upcoming',
+        hasAnchorBook: false,
         priceLow,
         priceHigh,
         issueSizeCr: null,
@@ -596,113 +750,13 @@ export async function fromExchangeCalendar(): Promise<LiveIPO[]> {
       });
 
       if (filingPath) {
-        registerFilingPath(ipo.name, ipo.slug, filingPath);
-        if (status === 'Open' && enrichTargets.length < 8) {
-          enrichTargets.push({ ipo, path: filingPath });
-        }
+        registerSecondaryFilingPath(ipo.name, ipo.slug, filingPath);
       }
-
       list.push(ipo);
     }
   }
 
-  if (enrichTargets.length > 0) {
-    const results = await Promise.allSettled(
-      enrichTargets.map((t) => fetchQuickFilingMetrics(t.path))
-    );
-    results.forEach((r, idx) => {
-      if (r.status === 'fulfilled' && r.value) {
-        const m = r.value;
-        const target = enrichTargets[idx].ipo;
-        if (m.issueSizeCr) target.issueSizeCr = m.issueSizeCr;
-        if (m.lotSize) target.lotSize = m.lotSize;
-        if (m.hasAnchorBook) target.hasAnchorBook = true;
-        if (m.subscriptionX != null) target.subscriptionX = m.subscriptionX;
-        if (m.qibSubX != null) target.qibSubX = m.qibSubX;
-        if (m.niiSubX != null) target.niiSubX = m.niiSubX;
-        if (m.retailSubX != null) target.retailSubX = m.retailSubX;
-        const risk = evaluateIpoRisk(target);
-        target.riskRating = risk.riskRating;
-        target.financialProfile = risk.financialProfile;
-        target.riskSummary = risk.riskSummary;
-        const horizon = classifyIpoHorizon(target);
-        target.horizonTag = horizon.horizonTag;
-        target.horizonReason = horizon.horizonReason;
-      }
-    });
-  }
-
   if (list.length === 0) throw new Error('exchange-calendar: no rows parsed');
-  return list;
-}
-
-export async function fromIpoWatch(): Promise<LiveIPO[]> {
-  const res = await timedFetch('https://ipowatch.in/ipo-grey-market-premium-latest-ipo-gmp/', {
-    headers: { 'Referer': 'https://ipowatch.in/' },
-  }, 7000);
-  if (!res.ok) throw new Error(`ipowatch: HTTP ${res.status}`);
-  const html = await res.text();
-
-  const tableMatches = html.match(/<table[^>]*id="tablepress-(21|9)"[^>]*>[\s\S]*?<\/table>/gi) || html.match(/<table[\s\S]*?<\/table>/gi) || [];
-  const list: LiveIPO[] = [];
-
-  for (const tbl of tableMatches) {
-    const rowMatches = tbl.match(/<tr[^>]*>[\s\S]*?<\/tr>/gi) || [];
-    for (const tr of rowMatches) {
-      if (tr.includes('<th')) continue;
-      const cells = tr.match(/<td[^>]*>[\s\S]*?<\/td>/gi) || [];
-      if (cells.length < 5) continue;
-
-      const rawCol1 = cells[0] || '';
-      const linkMatch = rawCol1.match(/<a[^>]*>([\s\S]*?)<\/a>/i);
-      const rawName = linkMatch ? stripTags(linkMatch[1]) : stripTags(rawCol1);
-      const name = cleanIpoName(rawName);
-
-      const statusText = cells[7] ? stripTags(cells[7]) : rawCol1;
-      let status: LiveIPO['status'] = 'Unknown';
-      if (/open/i.test(statusText)) status = 'Open';
-      else if (/upcoming/i.test(statusText)) status = 'Upcoming';
-      else if (/listed/i.test(statusText)) status = 'Listed';
-      else if (/closed|allot/i.test(statusText)) status = 'Closed';
-
-      const bandText = stripTags(cells[3] || '');
-      const bandNums = nums(bandText).filter((n) => n > 0);
-      const priceHigh = bandNums.length ? bandNums[bandNums.length - 1] : null;
-      const priceLow = bandNums.length > 1 ? bandNums[0] : priceHigh;
-
-      const col5 = cells[5] ? stripTags(cells[5]) : '';
-      const col6 = cells[6] ? stripTags(cells[6]) : '';
-      const category = detectCategory(`${rawName} ${col5} ${col6}`, null);
-      const dates = isCleanDateString(col5)
-        ? col5
-        : isCleanDateString(col6)
-          ? col6
-          : '';
-
-      if (name && name.length > 1) {
-        list.push(
-          finalizeIpo({
-            name,
-            status,
-            category,
-            hasAnchorBook: false,
-            priceLow,
-            priceHigh,
-            issueSizeCr: null,
-            lotSize: null,
-            dates,
-            subscriptionX: null,
-            qibSubX: null,
-            niiSubX: null,
-            retailSubX: null,
-            sources: ['Market IPO Feed'],
-          })
-        );
-      }
-    }
-  }
-
-  if (list.length === 0) throw new Error('ipowatch: no rows parsed');
   return list;
 }
 
@@ -773,23 +827,24 @@ export async function getLiveIpos(force = false) {
 
   const errors: string[] = [];
   const used: string[] = [];
-  const [calRes, watchRes] = await Promise.allSettled([
+  const [primaryRes, subRes, calRes] = await Promise.allSettled([
+    fromPrimaryIpoFeed(),
+    fromPrimarySubscriptionFeed(),
     fromExchangeCalendar(),
-    fromIpoWatch(),
   ]);
 
   let list: LiveIPO[] = [];
 
-  if (calRes.status === 'fulfilled' && calRes.value.length > 0) {
-    used.push('Exchange IPO Feed');
-    list = [...calRes.value];
-  } else if (calRes.status === 'rejected') {
-    errors.push(calRes.reason?.message || 'exchange calendar failed');
+  if (primaryRes.status === 'fulfilled' && primaryRes.value.length > 0) {
+    used.push('PredictX Live Feed');
+    list = [...primaryRes.value];
+  } else if (primaryRes.status === 'rejected') {
+    errors.push(primaryRes.reason?.message || 'primary feed failed');
   }
 
-  if (watchRes.status === 'fulfilled' && watchRes.value.length > 0) {
-    used.push('Market IPO Feed');
-    for (const item of watchRes.value) {
+  if (subRes.status === 'fulfilled' && subRes.value.length > 0) {
+    used.push('Live Subscription Book');
+    for (const item of subRes.value) {
       const existing = findMatchingIpo(list, item.name);
       if (existing) {
         mergeIpoInto(existing, item);
@@ -797,8 +852,22 @@ export async function getLiveIpos(force = false) {
         list.push(item);
       }
     }
-  } else if (watchRes.status === 'rejected') {
-    errors.push(watchRes.reason?.message || 'market feed failed');
+  } else if (subRes.status === 'rejected') {
+    errors.push(subRes.reason?.message || 'subscription feed failed');
+  }
+
+  if (calRes.status === 'fulfilled' && calRes.value.length > 0) {
+    used.push('Exchange IPO Feed');
+    for (const item of calRes.value) {
+      const existing = findMatchingIpo(list, item.name);
+      if (existing) {
+        mergeIpoInto(existing, item);
+      } else {
+        list.push(item);
+      }
+    }
+  } else if (calRes.status === 'rejected') {
+    errors.push(calRes.reason?.message || 'exchange calendar failed');
   }
 
   if (list.length === 0) {

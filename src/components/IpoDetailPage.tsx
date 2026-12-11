@@ -917,7 +917,9 @@ export const IpoDetailPage: React.FC<IpoDetailPageProps> = ({
             {ipoDetail.kpis && ipoDetail.kpis.rows.length > 0 && (
               <div className="space-y-2">
                 <h3 className="text-xs font-bold text-slate-800 dark:text-slate-100">
-                  Shareholding Pattern (Pre-Offer vs Post-Offer)
+                  {/shareholder/i.test(ipoDetail.kpis.headers[0] || '')
+                    ? 'Shareholding Pattern (Pre-Offer vs Post-Offer)'
+                    : 'Key Performance Indicators (KPIs)'}
                 </h3>
                 <div className="overflow-x-auto">
                   <table className="w-full text-xs">
@@ -956,7 +958,9 @@ export const IpoDetailPage: React.FC<IpoDetailPageProps> = ({
             {ipoDetail.valuation && ipoDetail.valuation.rows.length > 0 && (
               <div className="space-y-2">
                 <h3 className="text-xs font-bold text-slate-800 dark:text-slate-100">
-                  Fresh Issue vs Offer for Sale (OFS) Breakdown
+                  {/issue structure/i.test(ipoDetail.valuation.headers[0] || '')
+                    ? 'Fresh Issue vs Offer for Sale (OFS) Breakdown'
+                    : 'Pre-IPO vs Post-IPO Valuation'}
                 </h3>
                 <div className="overflow-x-auto">
                   <table className="w-full text-xs">

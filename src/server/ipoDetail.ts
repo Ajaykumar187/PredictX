@@ -1,5 +1,6 @@
 import {
   getLiveIpos,
+  getInternalPrimaryDetailUrl,
   getInternalIpoFilingPath,
   normIpoName,
   stripTags,
@@ -81,6 +82,25 @@ export interface NativeIpoDetailPayload {
 const CACHE_TTL_MS = 10 * 60_000;
 const detailCache = new Map<string, { at: number; data: NativeIpoDetailPayload }>();
 
+function sanitizeWhiteLabel(text: string): string {
+  return text
+    .replace(/\b(?:on|at|via|from)?\s*investorgain(?:\.com)?\b/gi, '')
+    .replace(/\b(?:on|at|via|from)?\s*chittorgarh(?:\.com|\.net)?\b/gi, '')
+    .replace(/\s{2,}/g, ' ')
+    .replace(/\s+([.,;:])/g, '$1')
+    .trim();
+}
+
+function isOfficialProspectusUrl(url?: string): boolean {
+  if (!url) return false;
+  try {
+    const parsed = new URL(url);
+    return /(?:sebi\.gov\.in|nseindia\.com|bseindia\.com)$/i.test(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
 function parseHtmlTable(tableHtml: string): NativeIpoTableData | null {
   const trs = tableHtml.match(/<tr[^>]*>[\s\S]*?<\/tr>/gi) || [];
   if (trs.length === 0) return null;
@@ -92,11 +112,11 @@ function parseHtmlTable(tableHtml: string): NativeIpoTableData | null {
     const ths = tr.match(/<th[^>]*>[\s\S]*?<\/th>/gi);
     const tds = tr.match(/<td[^>]*>[\s\S]*?<\/td>/gi);
     if (ths && ths.length > 0 && headers.length === 0) {
-      headers = ths.map((c) => stripTags(c)).filter((c) => c.length > 0);
+      headers = ths.map((c) => sanitizeWhiteLabel(stripTags(c))).filter((c) => c.length > 0);
       continue;
     }
     if (tds && tds.length > 0) {
-      const row = tds.map((c) => stripTags(c));
+      const row = tds.map((c) => sanitizeWhiteLabel(stripTags(c)));
       if (row.some((v) => v.length > 0)) {
         rows.push(row);
       }
@@ -116,6 +136,20 @@ function fmtPriceBand(low: number | null, high: number | null): string {
     return `₹${low.toLocaleString('en-IN')} – ₹${high.toLocaleString('en-IN')}`;
   }
   return `₹${(high || low || 0).toLocaleString('en-IN')}`;
+}
+
+function fmtIsoDate(raw?: string): string {
+  if (!raw) return '';
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === '0000-00-00' || /^null$/i.test(trimmed)) return '';
+  const dt = new Date(trimmed);
+  if (Number.isNaN(dt.getTime())) return stripTags(trimmed);
+  return dt.toLocaleDateString('en-IN', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    timeZone: 'UTC',
+  });
 }
 
 function buildSebiLotRows(
@@ -207,6 +241,352 @@ function buildStandardSebiReservation(category: 'Mainboard' | 'SME'): NativeIpoT
   };
 }
 
+function extractEmbeddedPrimaryJson(html: string): any | null {
+  try {
+    const pushes = [...html.matchAll(/self\.__next_f\.push\(\[1,"([\s\S]*?)"\]\)/g)];
+    let joined = '';
+    for (const m of pushes) {
+      try {
+        joined += JSON.parse(`"${m[1]}"`);
+      } catch {
+      }
+    }
+    const markerIdx = joined.indexOf('"cacheKey":"ig_ipo_detail_v2');
+    if (markerIdx < 0) return null;
+    const start = joined.lastIndexOf('{"response":', markerIdx);
+    if (start < 0) return null;
+
+    let depth = 0;
+    let end = start;
+    let inStr = false;
+    let esc = false;
+    for (let i = start; i < joined.length; i++) {
+      const ch = joined[i];
+      if (inStr) {
+        if (esc) esc = false;
+        else if (ch === '\\') esc = true;
+        else if (ch === '"') inStr = false;
+      } else {
+        if (ch === '"') inStr = true;
+        else if (ch === '{') depth++;
+        else if (ch === '}') {
+          depth--;
+          if (depth === 0) {
+            end = i + 1;
+            break;
+          }
+        }
+      }
+    }
+    if (end <= start) return null;
+    const parsed = JSON.parse(joined.slice(start, end));
+    return parsed?.response || null;
+  } catch {
+    return null;
+  }
+}
+
+function parseRegistrarBasicInfo(name: string, html: string): NativeIpoRegistrarInfo {
+  const cleanName = sanitizeWhiteLabel(stripTags(name));
+  const websiteMatch = html.match(/href="(https?:\/\/[^"]+)"/i);
+  const website =
+    websiteMatch && !/investorgain|chittorgarh/i.test(websiteMatch[1])
+      ? websiteMatch[1]
+      : undefined;
+  const phoneMatch = html.match(/Phone:<\/strong>\s*([^<]+)/i);
+  const emailMatch = html.match(/Email:<\/strong>\s*([^<\s]+@[^<\s]+)/i);
+  const lines = html
+    .split(/<br\s*\/?>/i)
+    .map((l) => sanitizeWhiteLabel(stripTags(l)))
+    .filter((l) => l && !/^(Website|Phone|Email):/i.test(l) && l.toLowerCase() !== cleanName.toLowerCase());
+
+  return {
+    name: cleanName,
+    address: lines.join(', '),
+    website,
+    phone: phoneMatch ? stripTags(phoneMatch[1]).trim() : undefined,
+    email: emailMatch ? stripTags(emailMatch[1]).trim() : undefined,
+  };
+}
+
+function parsePrimaryDetailHtml(
+  html: string,
+  displayName: string,
+  liveMatch: LiveIPO | null
+): NativeIpoDetailPayload {
+  const embedded = extractEmbeddedPrimaryJson(html);
+  const d = embedded?.ipoData?.[0] || {};
+
+  const category: 'Mainboard' | 'SME' =
+    /sme/i.test(String(d.ipo_category_desc || d.ipo_listing_at || ''))
+      ? 'SME'
+      : liveMatch?.category || 'Mainboard';
+
+  const priceLow = Number(d.issue_price_lower) > 0 ? Number(d.issue_price_lower) : liveMatch?.priceLow ?? null;
+  const priceHigh =
+    Number(d.issue_price_upper) > 0
+      ? Number(d.issue_price_upper)
+      : Number(d.issue_price_final) > 0
+        ? Number(d.issue_price_final)
+        : liveMatch?.priceHigh ?? null;
+
+  const lotSize = Number(d.market_lot_size) > 0 ? Number(d.market_lot_size) : liveMatch?.lotSize ?? null;
+  const issueSizeCr =
+    Number(d.issue_size_in_amt) > 0
+      ? Number(d.issue_size_in_amt)
+      : liveMatch?.issueSizeCr ?? null;
+
+  const symbol =
+    (typeof d.nse_symbol === 'string' && d.nse_symbol.trim()) ||
+    (typeof d.nse_cd === 'string' && d.nse_cd.trim()) ||
+    liveMatch?.symbol;
+
+  const sector =
+    (typeof d.company_sector === 'string' && d.company_sector.trim()) ||
+    liveMatch?.sector;
+
+  const incorporated =
+    typeof d.company_incorporation === 'string' && d.company_incorporation.trim()
+      ? d.company_incorporation.trim()
+      : undefined;
+
+  const details: NativeIpoKeyValue[] = [];
+  const pushDetail = (label: string, val?: string | number | null) => {
+    const s = sanitizeWhiteLabel(stripTags(String(val ?? '')));
+    if (s && s !== 'null' && s !== 'undefined' && s !== '0') {
+      details.push({ label, value: s });
+    }
+  };
+
+  if (symbol) pushDetail('Exchange Symbol', symbol);
+  pushDetail('IPO Category', `${category} IPO`);
+  if (d.issue_process_type_desc) pushDetail('Issue Type', d.issue_process_type_desc);
+  if (d.ipo_listing_at) pushDetail('Listing Exchanges', d.ipo_listing_at);
+  if (d.face_value) pushDetail('Face Value', `₹${d.face_value} per equity share`);
+  pushDetail('Issue Price Band', fmtPriceBand(priceLow, priceHigh));
+  if (d.issue_size) pushDetail('Total Issue Size', d.issue_size);
+  else if (issueSizeCr) pushDetail('Total Issue Size', `₹${issueSizeCr.toLocaleString('en-IN')} Cr`);
+  if (d.fresh_issue) pushDetail('Fresh Issue', d.fresh_issue);
+  if (d.ofs) pushDetail('Offer for Sale (OFS)', d.ofs);
+  if (lotSize) pushDetail('Market Lot Size', `${lotSize.toLocaleString('en-IN')} shares`);
+  if (lotSize && priceHigh) {
+    pushDetail('Min Retail Investment', `₹${Math.round(lotSize * priceHigh).toLocaleString('en-IN')}`);
+  }
+  if (d.market_cap && Number(d.market_cap) > 0) {
+    pushDetail('Post-Issue Market Cap', `₹${Number(d.market_cap).toLocaleString('en-IN')} Cr`);
+  }
+  if (d.promoter_shareholding_pre_issue) {
+    pushDetail('Promoter Holding (Pre-IPO)', `${d.promoter_shareholding_pre_issue}%`);
+  }
+  if (d.promoter_shareholding_post_issue) {
+    pushDetail('Promoter Holding (Post-IPO)', `${d.promoter_shareholding_post_issue}%`);
+  }
+
+  const nowMs = Date.now();
+  const timelineCandidates: Array<{ event: string; raw?: string }> = [
+    { event: 'IPO Open Date', raw: d.issue_open_date || liveMatch?.openDate },
+    { event: 'IPO Close Date', raw: d.issue_close_date || liveMatch?.closeDate },
+    { event: 'Basis of Allotment', raw: d.timetable_boa_dt || d.basic_of_allotment_dt },
+    { event: 'Initiation of Refunds', raw: d.timetable_refunds_dt },
+    { event: 'Credit of Shares to Demat', raw: d.timetable_share_credit_dt },
+    { event: 'IPO Listing Date', raw: d.timetable_listing_dt || liveMatch?.listingDate },
+  ];
+  const timeline: NativeIpoTimelineItem[] = [];
+  for (const item of timelineCandidates) {
+    const formatted = fmtIsoDate(item.raw);
+    if (!formatted) continue;
+    const ts = Date.parse(String(item.raw || '').replace(/(\d+)(st|nd|rd|th)/gi, '$1'));
+    timeline.push({
+      event: item.event,
+      date: formatted,
+      active: Number.isFinite(ts) ? ts <= nowMs : false,
+    });
+  }
+
+  let reservation: NativeIpoTableData | null = null;
+  let objectives: NativeIpoTableData | null = null;
+  let financials: NativeIpoTableData | null = null;
+  let kpis: NativeIpoTableData | null = null;
+  let valuation: NativeIpoTableData | null = null;
+  let peers: NativeIpoPeerItem[] = [];
+
+  const tableMatches = [...html.matchAll(/<table[^>]*>([\s\S]*?)<\/table>/gi)];
+  for (const m of tableMatches) {
+    const tblHtml = m[0];
+    if (/A\/C Opening|Open Free Account|AMC|F&O Trade/i.test(tblHtml)) continue;
+    const pos = m.index || 0;
+    const before = stripTags(html.slice(Math.max(0, pos - 280), pos));
+    const parsed = parseHtmlTable(tblHtml);
+    if (!parsed) continue;
+
+    const hdr = parsed.headers.join(' ').toLowerCase();
+    const firstCol = parsed.rows.map((r) => r[0] || '').join(' ').toLowerCase();
+
+    if (!reservation && (/investor category/i.test(hdr) || /issue reservation|ipo reservation/i.test(before))) {
+      reservation = parsed;
+      continue;
+    }
+    if (!objectives && (/issue objects|objects of the issue/i.test(hdr + ' ' + before) || /utilise the net proceeds/i.test(before))) {
+      objectives = parsed;
+      continue;
+    }
+    if (!financials && (/period ended/i.test(hdr) || /restated consolidated|financial highlights/i.test(before)) && /assets|total income|revenue/i.test(firstCol)) {
+      financials = parsed;
+      continue;
+    }
+    if (!kpis && (/^kpi\b/i.test(hdr) || /key performance indicators/i.test(before)) && /roce|ronw|roe|margin|debt/i.test(firstCol)) {
+      kpis = parsed;
+      continue;
+    }
+    if (!valuation && /pre ipo/i.test(hdr) && /post ipo/i.test(hdr)) {
+      valuation = parsed;
+      continue;
+    }
+    if (peers.length === 0 && (/peer comparison/i.test(before) || (/company/i.test(parsed.headers[0] || '') && /p\/e|ronw|eps|nav/i.test(hdr)))) {
+      const metricCols = parsed.headers.slice(1);
+      if (metricCols.length >= 2) {
+        peers = parsed.rows
+          .filter((r) => r[0] && r[0].length > 1)
+          .map((r, idx) => ({
+            company: r[0],
+            isSubjectIpo: idx === 0 || normIpoName(r[0]) === normIpoName(displayName),
+            metrics: metricCols.map((label, cIdx) => ({
+              label,
+              value: r[cIdx + 1] || '—',
+            })),
+          }));
+      }
+      continue;
+    }
+  }
+
+  if (!kpis) {
+    const kpiRows: string[][] = [];
+    if (d.kpi_roe) kpiRows.push(['ROE (%)', `${d.kpi_roe}%`]);
+    if (d.kpi_roce) kpiRows.push(['ROCE (%)', `${d.kpi_roce}%`]);
+    if (d.kpi_ronw) kpiRows.push(['RoNW (%)', `${d.kpi_ronw}%`]);
+    if (d.kpi_pat_margin) kpiRows.push(['PAT Margin (%)', `${d.kpi_pat_margin}%`]);
+    if (d.kpi_ebitda) kpiRows.push(['EBITDA Margin (%)', `${d.kpi_ebitda}%`]);
+    if (d.kpi_debt_equity) kpiRows.push(['Debt / Equity', String(d.kpi_debt_equity)]);
+    if (kpiRows.length > 0) {
+      kpis = {
+        headers: ['KPI Metric', d.kpi_as_of_date ? `As of ${fmtIsoDate(d.kpi_as_of_date)}` : 'Latest FY'],
+        rows: kpiRows,
+      };
+    }
+  }
+
+  if (!valuation) {
+    const valRows: string[][] = [];
+    if (d.kpi_eps || d.kpi_eps_post) {
+      valRows.push(['EPS (₹)', d.kpi_eps ? `₹${d.kpi_eps}` : '—', d.kpi_eps_post ? `₹${d.kpi_eps_post}` : '—']);
+    }
+    if (d.pe_ratio || d.post_pe_ratio) {
+      valRows.push(['P/E (x)', d.pe_ratio ? `${d.pe_ratio}x` : '—', d.post_pe_ratio ? `${d.post_pe_ratio}x` : '—']);
+    }
+    if (d.promoter_shareholding_pre_issue || d.promoter_shareholding_post_issue) {
+      valRows.push([
+        'Promoter Holding',
+        d.promoter_shareholding_pre_issue ? `${d.promoter_shareholding_pre_issue}%` : '—',
+        d.promoter_shareholding_post_issue ? `${d.promoter_shareholding_post_issue}%` : '—',
+      ]);
+    }
+    if (valRows.length > 0) {
+      valuation = { headers: ['Metric', 'Pre-IPO', 'Post-IPO'], rows: valRows };
+    }
+  }
+
+  const aboutHtml = typeof d.about_company === 'string' ? d.about_company : '';
+  const summaryHtml = typeof d.ipo_detail === 'string' ? d.ipo_detail : '';
+  const aboutParagraphs = [...aboutHtml.matchAll(/<p[^>]*>([\s\S]*?)<\/p>/gi)]
+    .map((m) => sanitizeWhiteLabel(stripTags(m[1])))
+    .filter((p) => p.length > 30 && !/refer to .* drhp|lead manager|registrar of the issue/i.test(p))
+    .slice(0, 4);
+
+  const summaryParas = [...summaryHtml.matchAll(/<p[^>]*>([\s\S]*?)<\/p>/gi)]
+    .map((m) => sanitizeWhiteLabel(stripTags(m[1])))
+    .filter((p) => p.length > 25 && !/gmp|grey market|refer to .* drhp/i.test(p));
+
+  const strengths = [...aboutHtml.matchAll(/<li[^>]*>([\s\S]*?)<\/li>/gi)]
+    .map((m) => sanitizeWhiteLabel(stripTags(m[1])))
+    .filter((s) => s.length > 12)
+    .slice(0, 6);
+
+  const leadManagers: string[] = Array.isArray(embedded?.ipoLeadManagersList)
+    ? embedded.ipoLeadManagersList
+        .map((lm: any) => sanitizeWhiteLabel(String(lm?.comp_name || '')))
+        .filter((s: string) => s.length > 1)
+    : [];
+
+  let registrar: NativeIpoRegistrarInfo | null = null;
+  if (Array.isArray(embedded?.registrarInfo) && embedded.registrarInfo[0]) {
+    const r = embedded.registrarInfo[0];
+    registrar = parseRegistrarBasicInfo(
+      String(r.registrar_name || 'IPO Registrar'),
+      String(r.registrar_basic_info || '')
+    );
+  }
+
+  const prospectusUrl = isOfficialProspectusUrl(d.prospectus_rhp)
+    ? d.prospectus_rhp
+    : isOfficialProspectusUrl(d.prospectus_drhp)
+      ? d.prospectus_drhp
+      : undefined;
+
+  const lotSizes = buildSebiLotRows(priceHigh, lotSize, category);
+
+  const enrichedLive: LiveIPO | null = liveMatch
+    ? {
+        ...liveMatch,
+        symbol: symbol || liveMatch.symbol,
+        sector: sector || liveMatch.sector,
+        priceLow: priceLow ?? liveMatch.priceLow,
+        priceHigh: priceHigh ?? liveMatch.priceHigh,
+        issueSizeCr: issueSizeCr ?? liveMatch.issueSizeCr,
+        lotSize: lotSize ?? liveMatch.lotSize,
+      }
+    : null;
+
+  return {
+    ok: true,
+    name: displayName,
+    title: `${displayName} ${category === 'SME' ? 'SME ' : ''}IPO Details`,
+    sourceSite: 'PredictX IPO Desk',
+    fetchedAt: new Date().toISOString(),
+    summary: summaryParas[0] || aboutParagraphs[0],
+    prospectusUrl,
+    liveFeedMatch: enrichedLive,
+    details,
+    timeline:
+      timeline.length > 0
+        ? timeline
+        : buildFallbackPayload(displayName, enrichedLive).timeline,
+    lotSizeNote:
+      lotSizes.length > 0 && lotSize
+        ? `Minimum bid is ${lotSize.toLocaleString('en-IN')} shares (${lotSizes[0].amount}) at the upper price band.`
+        : undefined,
+    lotSizes,
+    reservationSummary: reservation
+      ? 'Issue Share Quota Allocation (RHP / DRHP)'
+      : `Standard SEBI ${category} Share Reservation Structure`,
+    reservation: reservation || buildStandardSebiReservation(category),
+    about: {
+      sector,
+      incorporated,
+      paragraphs: aboutParagraphs,
+      strengths,
+    },
+    objectives,
+    financialsSummary: financials ? 'Restated Consolidated Financial Highlights (₹ Crores)' : undefined,
+    financials,
+    kpis,
+    valuation,
+    peers,
+    leadManagers,
+    registrar,
+  };
+}
+
 function extractSectionHtml(html: string, headingPattern: RegExp): string {
   const re = new RegExp(
     `(<h[234][^>]*>[\\s\\S]*?${headingPattern.source}[\\s\\S]*?<\\/h[234]>)([\\s\\S]*?)(?=<h[23][^>]*>|<footer|$)`,
@@ -216,18 +596,227 @@ function extractSectionHtml(html: string, headingPattern: RegExp): string {
   return m ? m[2] : '';
 }
 
-function parseListItems(sectionHtml: string, maxItems = 8): string[] {
-  const items = [...sectionHtml.matchAll(/<li[^>]*>([\s\S]*?)<\/li>/gi)]
-    .map((m) => stripTags(m[1]))
-    .filter((s) => s.length > 10);
-  return items.slice(0, maxItems);
-}
+function parseSecondaryDetailHtml(
+  html: string,
+  displayName: string,
+  liveMatch: LiveIPO | null
+): NativeIpoDetailPayload {
+  const pageText = stripTags(html);
 
-function parseParagraphs(sectionHtml: string, maxItems = 4): string[] {
-  const paras = [...sectionHtml.matchAll(/<p[^>]*>([\s\S]*?)<\/p>/gi)]
-    .map((m) => stripTags(m[1]))
-    .filter((s) => s.length > 35 && !/sign-up|account|apply now|zerodha/i.test(s));
-  return paras.slice(0, maxItems);
+  let lotSize = liveMatch?.lotSize ?? null;
+  const lotMatch = pageText.match(/Lot size\s+(\d[\d,]*)/i);
+  if (lotMatch) {
+    const n = Number(lotMatch[1].replace(/,/g, ''));
+    if (Number.isFinite(n) && n > 0 && n < 100000) lotSize = n;
+  }
+
+  let issueSizeCr = liveMatch?.issueSizeCr ?? null;
+  const totalSizeMatch = pageText.match(/Total issue size\s+([\d,.]+)/i);
+  const quickSizeMatch = pageText.match(/Issue size\s+([\d,.]+)\s*cr/i);
+  const rawSizeStr = totalSizeMatch?.[1] || quickSizeMatch?.[1];
+  if (rawSizeStr) {
+    const n = Number(rawSizeStr.replace(/,/g, ''));
+    if (Number.isFinite(n) && n > 0) issueSizeCr = n;
+  }
+
+  const freshMatch = pageText.match(/Fresh Issue[^0-9]*([\d,.]+)/i);
+  const ofsMatch = pageText.match(/Offer for sale[^0-9]*([\d,.]+)/i);
+
+  const tableMatches = [...html.matchAll(/<table[^>]*>([\s\S]*?)<\/table>/gi)];
+  let timeline: NativeIpoTimelineItem[] = [];
+  let objectives: NativeIpoTableData | null = null;
+  let financials: NativeIpoTableData | null = null;
+  let shareholding: NativeIpoTableData | null = null;
+  let subscriptionTable: NativeIpoTableData | null = null;
+  let peers: NativeIpoPeerItem[] = [];
+
+  let qibSubX = liveMatch?.qibSubX ?? null;
+  let niiSubX = liveMatch?.niiSubX ?? null;
+  let retailSubX = liveMatch?.retailSubX ?? null;
+  let subscriptionX = liveMatch?.subscriptionX ?? null;
+
+  const nowMs = Date.now();
+  for (const m of tableMatches) {
+    const tblHtml = m[0];
+    const pos = m.index || 0;
+    const before = stripTags(html.slice(Math.max(0, pos - 240), pos));
+    const parsed = parseHtmlTable(tblHtml);
+    if (!parsed) continue;
+
+    const joinedHeaders = parsed.headers.join(' ').toLowerCase();
+    const firstRowText = parsed.rows.map((r) => r.join(' ')).join(' ').toLowerCase();
+
+    if (/schedule|issue open date|allotment finalization/i.test(before + ' ' + firstRowText + ' ' + joinedHeaders)) {
+      const allRows = parsed.headers.length === 2 ? [parsed.headers, ...parsed.rows] : parsed.rows;
+      const parsedTimeline: NativeIpoTimelineItem[] = [];
+      for (const r of allRows) {
+        if (r.length < 2) continue;
+        const ev = r[0].trim();
+        const dt = r[1].trim();
+        if (!ev || !dt || /funds raised/i.test(ev)) continue;
+        const parsedDt = Date.parse(dt.replace(/\(.*?\)/g, '').trim());
+        parsedTimeline.push({
+          event: ev,
+          date: dt,
+          active: Number.isFinite(parsedDt) ? parsedDt <= nowMs : false,
+        });
+      }
+      if (parsedTimeline.length >= 3 && timeline.length === 0) {
+        timeline = parsedTimeline;
+        continue;
+      }
+    }
+
+    if (/purpose|utilisation|objects/i.test(before + ' ' + joinedHeaders) && !objectives) {
+      objectives = parsed;
+      continue;
+    }
+
+    if (/particulars|net worth|borrowings|total assets|revenue/i.test(before + ' ' + joinedHeaders + ' ' + firstRowText) && !/company/i.test(parsed.headers[0] || '') && !financials) {
+      financials = parsed;
+      continue;
+    }
+
+    if (/peer comparison/i.test(before) || (/company/i.test(parsed.headers[0] || '') && /p\/e|ronw|eps|revenue/i.test(joinedHeaders))) {
+      const metricHeaders = parsed.headers.slice(1);
+      peers = parsed.rows
+        .filter((r) => r[0] && r[0].length > 1)
+        .map((r, idx) => ({
+          company: r[0],
+          isSubjectIpo: idx === 0 || normIpoName(r[0]) === normIpoName(displayName),
+          metrics: metricHeaders.map((h, hIdx) => ({
+            label: h,
+            value: r[hIdx + 1] || '—',
+          })),
+        }));
+      continue;
+    }
+
+    if (/shareholder|promoter|pre-offer|who owns/i.test(before + ' ' + joinedHeaders)) {
+      shareholding = parsed;
+      continue;
+    }
+
+    if (/subscription|reserved|applied/i.test(before + ' ' + joinedHeaders)) {
+      subscriptionTable = parsed;
+      let totalReserved = 0;
+      let totalApplied = 0;
+      for (const r of parsed.rows) {
+        if (r.length < 4) continue;
+        const cat = r[0].toLowerCase();
+        const resNum = Number(r[1].replace(/,/g, ''));
+        const appNum = Number(r[2].replace(/,/g, ''));
+        const subMatch = r[3].replace(/,/g, '').match(/(\d+(?:\.\d+)?)\s*x/i);
+        const subVal = subMatch ? Number(subMatch[1]) : null;
+        if (cat.includes('total')) {
+          if (subVal != null) subscriptionX = subVal;
+          continue;
+        }
+        if (Number.isFinite(resNum) && resNum > 0) totalReserved += resNum;
+        if (Number.isFinite(appNum) && appNum >= 0) totalApplied += appNum;
+        if (subVal != null) {
+          if (cat.includes('institutional') || cat.includes('qib')) qibSubX = subVal;
+          else if (cat.includes('nii') || cat.includes('hni')) niiSubX = subVal;
+          else if (cat.includes('retail')) retailSubX = subVal;
+        }
+      }
+      if (subscriptionX == null && totalReserved > 0 && totalApplied > 0) {
+        subscriptionX = Number((totalApplied / totalReserved).toFixed(2));
+      }
+    }
+  }
+
+  const aboutHtml = extractSectionHtml(html, /About\s+/i);
+  const strengthsHtml = extractSectionHtml(html, /Strengths/i);
+  const risksHtml = extractSectionHtml(html, /Risks/i);
+
+  const aboutParagraphs = [...aboutHtml.matchAll(/<p[^>]*>([\s\S]*?)<\/p>/gi)]
+    .map((m) => sanitizeWhiteLabel(stripTags(m[1])))
+    .filter((s) => s.length > 35 && !/sign-up|account|apply now|zerodha/i.test(s))
+    .slice(0, 4);
+  const strengths = [...strengthsHtml.matchAll(/<li[^>]*>([\s\S]*?)<\/li>/gi)]
+    .map((m) => sanitizeWhiteLabel(stripTags(m[1])))
+    .filter((s) => s.length > 10)
+    .slice(0, 6);
+  const risks = [...risksHtml.matchAll(/<li[^>]*>([\s\S]*?)<\/li>/gi)]
+    .map((m) => sanitizeWhiteLabel(stripTags(m[1])))
+    .filter((s) => s.length > 10)
+    .slice(0, 6);
+
+  const category = liveMatch?.category || 'Mainboard';
+  const enrichedLive: LiveIPO | null = liveMatch
+    ? {
+        ...liveMatch,
+        issueSizeCr: issueSizeCr ?? liveMatch.issueSizeCr,
+        lotSize: lotSize ?? liveMatch.lotSize,
+        subscriptionX: subscriptionX ?? liveMatch.subscriptionX,
+        qibSubX: qibSubX ?? liveMatch.qibSubX,
+        niiSubX: niiSubX ?? liveMatch.niiSubX,
+        retailSubX: retailSubX ?? liveMatch.retailSubX,
+      }
+    : null;
+
+  const details: NativeIpoKeyValue[] = [
+    ...(enrichedLive?.symbol ? [{ label: 'Exchange Symbol', value: enrichedLive.symbol }] : []),
+    { label: 'IPO Category', value: `${category} IPO` },
+    { label: 'Sector', value: enrichedLive?.sector || 'Diversified Services' },
+    { label: 'Issue Price Band', value: fmtPriceBand(enrichedLive?.priceLow ?? null, enrichedLive?.priceHigh ?? null) },
+    { label: 'Total Issue Size', value: issueSizeCr ? `₹${issueSizeCr.toLocaleString('en-IN')} Cr` : 'TBA' },
+    ...(freshMatch ? [{ label: 'Fresh Issue', value: `₹${freshMatch[1]} Cr` }] : []),
+    ...(ofsMatch ? [{ label: 'Offer for Sale (OFS)', value: `₹${ofsMatch[1]} Cr` }] : []),
+    { label: 'Market Lot Size', value: lotSize ? `${lotSize.toLocaleString('en-IN')} shares` : 'TBA' },
+    ...(lotSize && enrichedLive?.priceHigh
+      ? [{ label: 'Min Retail Investment', value: `₹${Math.round(lotSize * enrichedLive.priceHigh).toLocaleString('en-IN')}` }]
+      : []),
+    { label: 'Issue Dates', value: enrichedLive?.dates || 'TBA' },
+    { label: 'Listing Date', value: enrichedLive?.listingDate || 'TBA' },
+    { label: 'Listing Exchanges', value: category === 'SME' ? 'NSE SME / BSE SME' : 'NSE, BSE' },
+  ];
+
+  const lotSizes = buildSebiLotRows(enrichedLive?.priceHigh ?? null, lotSize, category);
+
+  const issueBreakdownRows: string[][] = [];
+  if (issueSizeCr) issueBreakdownRows.push(['Total Issue Size', `₹${issueSizeCr.toLocaleString('en-IN')} Cr`]);
+  if (freshMatch) issueBreakdownRows.push(['Fresh Issue (Company Proceeds)', `₹${freshMatch[1]} Cr`]);
+  if (ofsMatch) issueBreakdownRows.push(['Offer for Sale (Existing Shareholders)', `₹${ofsMatch[1]} Cr`]);
+
+  return {
+    ok: true,
+    name: displayName,
+    title: `${displayName} IPO — PredictX Research Dossier`,
+    sourceSite: 'PredictX IPO Desk',
+    fetchedAt: new Date().toISOString(),
+    summary: aboutParagraphs[0],
+    liveFeedMatch: enrichedLive,
+    details,
+    timeline: timeline.length > 0 ? timeline : buildFallbackPayload(displayName, enrichedLive).timeline,
+    lotSizeNote:
+      lotSizes.length > 0 && lotSize
+        ? `Minimum bid is ${lotSize.toLocaleString('en-IN')} shares (${lotSizes[0].amount}) at the upper band.`
+        : undefined,
+    lotSizes,
+    reservationSummary: subscriptionTable
+      ? 'Live Category Quota, Bid Volume & Subscription Breakdown'
+      : `Standard SEBI ${category} Share Reservation Structure`,
+    reservation: subscriptionTable || buildStandardSebiReservation(category),
+    about: {
+      sector: enrichedLive?.sector,
+      paragraphs: aboutParagraphs,
+      strengths,
+      risks,
+    },
+    objectives,
+    financialsSummary: financials ? 'Restated Balance Sheet & Cash Flow (₹ Crores)' : undefined,
+    financials,
+    kpis: shareholding,
+    valuation:
+      issueBreakdownRows.length > 0
+        ? { headers: ['Issue Structure Component', 'Value'], rows: issueBreakdownRows }
+        : null,
+    peers,
+    leadManagers: [],
+    registrar: null,
+  };
 }
 
 function buildFallbackPayload(
@@ -336,251 +925,45 @@ export async function fetchNativeIpoDetail(params: {
     }
   }
 
-  const filingPath =
+  const primaryUrl =
+    getInternalPrimaryDetailUrl(liveMatch?.slug) ||
+    getInternalPrimaryDetailUrl(params.slug) ||
+    getInternalPrimaryDetailUrl(liveMatch?.name || params.name);
+
+  if (primaryUrl) {
+    try {
+      const res = await timedFetch(primaryUrl, {
+        headers: { Referer: 'https://www.investorgain.com/' },
+      }, 9000);
+      if (res.ok) {
+        const html = await res.text();
+        const payload = parsePrimaryDetailHtml(html, displayName, liveMatch);
+        detailCache.set(cacheKey, { at: Date.now(), data: payload });
+        return payload;
+      }
+    } catch {
+    }
+  }
+
+  const secondaryPath =
     getInternalIpoFilingPath(liveMatch?.slug) ||
     getInternalIpoFilingPath(params.slug) ||
     getInternalIpoFilingPath(liveMatch?.name || params.name);
 
-  if (!filingPath) {
-    const fallback = buildFallbackPayload(displayName, liveMatch);
-    detailCache.set(cacheKey, { at: Date.now(), data: fallback });
-    return fallback;
+  if (secondaryPath) {
+    try {
+      const res = await timedFetch(`https://zerodha.com${secondaryPath}`, {}, 8500);
+      if (res.ok) {
+        const html = await res.text();
+        const payload = parseSecondaryDetailHtml(html, displayName, liveMatch);
+        detailCache.set(cacheKey, { at: Date.now(), data: payload });
+        return payload;
+      }
+    } catch {
+    }
   }
 
-  try {
-    const res = await timedFetch(`https://zerodha.com${filingPath}`, {}, 8500);
-    if (!res.ok) {
-      const fallback = buildFallbackPayload(displayName, liveMatch);
-      return fallback;
-    }
-
-    const html = await res.text();
-    const pageText = stripTags(html);
-
-    let lotSize = liveMatch?.lotSize ?? null;
-    const lotMatch = pageText.match(/Lot size\s+(\d[\d,]*)/i);
-    if (lotMatch) {
-      const n = Number(lotMatch[1].replace(/,/g, ''));
-      if (Number.isFinite(n) && n > 0 && n < 100000) lotSize = n;
-    }
-
-    let issueSizeCr = liveMatch?.issueSizeCr ?? null;
-    const totalSizeMatch = pageText.match(/Total issue size\s+([\d,.]+)/i);
-    const quickSizeMatch = pageText.match(/Issue size\s+([\d,.]+)\s*cr/i);
-    const rawSizeStr = totalSizeMatch?.[1] || quickSizeMatch?.[1];
-    if (rawSizeStr) {
-      const n = Number(rawSizeStr.replace(/,/g, ''));
-      if (Number.isFinite(n) && n > 0) issueSizeCr = n;
-    }
-
-    const freshMatch = pageText.match(/Fresh Issue[^0-9]*([\d,.]+)/i);
-    const ofsMatch = pageText.match(/Offer for sale[^0-9]*([\d,.]+)/i);
-    const prospectusMatch = html.match(/href="(https?:\/\/[^"]+\.pdf[^"]*)"/i);
-    const prospectusUrl = prospectusMatch ? prospectusMatch[1] : undefined;
-
-    const tableMatches = [...html.matchAll(/<table[^>]*>([\s\S]*?)<\/table>/gi)];
-    let timeline: NativeIpoTimelineItem[] = [];
-    let objectives: NativeIpoTableData | null = null;
-    let financials: NativeIpoTableData | null = null;
-    let shareholding: NativeIpoTableData | null = null;
-    let subscriptionTable: NativeIpoTableData | null = null;
-    let peers: NativeIpoPeerItem[] = [];
-
-    let qibSubX = liveMatch?.qibSubX ?? null;
-    let niiSubX = liveMatch?.niiSubX ?? null;
-    let retailSubX = liveMatch?.retailSubX ?? null;
-    let subscriptionX = liveMatch?.subscriptionX ?? null;
-
-    const nowMs = Date.now();
-    for (const m of tableMatches) {
-      const tblHtml = m[0];
-      const pos = m.index || 0;
-      const before = stripTags(html.slice(Math.max(0, pos - 240), pos));
-      const parsed = parseHtmlTable(tblHtml);
-      if (!parsed) continue;
-
-      const joinedHeaders = parsed.headers.join(' ').toLowerCase();
-      const firstRowText = parsed.rows.map((r) => r.join(' ')).join(' ').toLowerCase();
-
-      if (/schedule|issue open date|allotment finalization/i.test(before + ' ' + firstRowText + ' ' + joinedHeaders)) {
-        const allRows = parsed.headers.length === 2 ? [parsed.headers, ...parsed.rows] : parsed.rows;
-        const parsedTimeline: NativeIpoTimelineItem[] = [];
-        for (const r of allRows) {
-          if (r.length < 2) continue;
-          const ev = r[0].trim();
-          const dt = r[1].trim();
-          if (!ev || !dt || /funds raised/i.test(ev)) continue;
-          const parsedDt = Date.parse(dt.replace(/\(.*?\)/g, '').trim());
-          parsedTimeline.push({
-            event: ev,
-            date: dt,
-            active: Number.isFinite(parsedDt) ? parsedDt <= nowMs : false,
-          });
-        }
-        if (parsedTimeline.length >= 3 && timeline.length === 0) {
-          timeline = parsedTimeline;
-          continue;
-        }
-      }
-
-      if (/purpose|utilisation|objects/i.test(before + ' ' + joinedHeaders) && !objectives) {
-        objectives = parsed;
-        continue;
-      }
-
-      if (/particulars|net worth|borrowings|total assets|revenue/i.test(before + ' ' + joinedHeaders + ' ' + firstRowText) && !/company/i.test(parsed.headers[0] || '') && !financials) {
-        financials = parsed;
-        continue;
-      }
-
-      if (/peer comparison/i.test(before) || (/company/i.test(parsed.headers[0] || '') && /p\/e|ronw|eps|revenue/i.test(joinedHeaders))) {
-        const metricHeaders = parsed.headers.slice(1);
-        peers = parsed.rows
-          .filter((r) => r[0] && r[0].length > 1)
-          .map((r, idx) => ({
-            company: r[0],
-            isSubjectIpo: idx === 0 || normIpoName(r[0]) === normIpoName(displayName),
-            metrics: metricHeaders.map((h, hIdx) => ({
-              label: h,
-              value: r[hIdx + 1] || '—',
-            })),
-          }));
-        continue;
-      }
-
-      if (/shareholder|promoter|pre-offer|who owns/i.test(before + ' ' + joinedHeaders)) {
-        shareholding = parsed;
-        continue;
-      }
-
-      if (/subscription|reserved|applied/i.test(before + ' ' + joinedHeaders)) {
-        subscriptionTable = parsed;
-        let totalReserved = 0;
-        let totalApplied = 0;
-        for (const r of parsed.rows) {
-          if (r.length < 4) continue;
-          const cat = r[0].toLowerCase();
-          const resNum = Number(r[1].replace(/,/g, ''));
-          const appNum = Number(r[2].replace(/,/g, ''));
-          const subMatch = r[3].replace(/,/g, '').match(/(\d+(?:\.\d+)?)\s*x/i);
-          const subVal = subMatch ? Number(subMatch[1]) : null;
-          if (cat.includes('total')) {
-            if (subVal != null) subscriptionX = subVal;
-            continue;
-          }
-          if (Number.isFinite(resNum) && resNum > 0) totalReserved += resNum;
-          if (Number.isFinite(appNum) && appNum >= 0) totalApplied += appNum;
-          if (subVal != null) {
-            if (cat.includes('institutional') || cat.includes('qib')) qibSubX = subVal;
-            else if (cat.includes('nii') || cat.includes('hni')) niiSubX = subVal;
-            else if (cat.includes('retail')) retailSubX = subVal;
-          }
-        }
-        if (subscriptionX == null && totalReserved > 0 && totalApplied > 0) {
-          subscriptionX = Number((totalApplied / totalReserved).toFixed(2));
-        }
-        continue;
-      }
-    }
-
-    const aboutHtml = extractSectionHtml(html, /About\s+/i);
-    const strengthsHtml = extractSectionHtml(html, /Strengths/i);
-    const risksHtml = extractSectionHtml(html, /Risks/i);
-
-    const aboutParagraphs = parseParagraphs(aboutHtml, 4);
-    const strengths = parseListItems(strengthsHtml, 6);
-    const risks = parseListItems(risksHtml, 6);
-
-    const category = liveMatch?.category || 'Mainboard';
-    const enrichedLive: LiveIPO | null = liveMatch
-      ? {
-          ...liveMatch,
-          issueSizeCr: issueSizeCr ?? liveMatch.issueSizeCr,
-          lotSize: lotSize ?? liveMatch.lotSize,
-          subscriptionX: subscriptionX ?? liveMatch.subscriptionX,
-          qibSubX: qibSubX ?? liveMatch.qibSubX,
-          niiSubX: niiSubX ?? liveMatch.niiSubX,
-          retailSubX: retailSubX ?? liveMatch.retailSubX,
-        }
-      : null;
-
-    const details: NativeIpoKeyValue[] = [
-      ...(enrichedLive?.symbol ? [{ label: 'Exchange Symbol', value: enrichedLive.symbol }] : []),
-      { label: 'IPO Category', value: `${category} IPO` },
-      { label: 'Sector', value: enrichedLive?.sector || 'Diversified Services' },
-      { label: 'Issue Price Band', value: fmtPriceBand(enrichedLive?.priceLow ?? null, enrichedLive?.priceHigh ?? null) },
-      {
-        label: 'Total Issue Size',
-        value: issueSizeCr ? `₹${issueSizeCr.toLocaleString('en-IN')} Cr` : 'TBA',
-      },
-      ...(freshMatch ? [{ label: 'Fresh Issue', value: `₹${freshMatch[1]} Cr` }] : []),
-      ...(ofsMatch ? [{ label: 'Offer for Sale (OFS)', value: `₹${ofsMatch[1]} Cr` }] : []),
-      {
-        label: 'Market Lot Size',
-        value: lotSize ? `${lotSize.toLocaleString('en-IN')} shares` : 'TBA',
-      },
-      ...(lotSize && enrichedLive?.priceHigh
-        ? [{ label: 'Min Retail Investment', value: `₹${Math.round(lotSize * enrichedLive.priceHigh).toLocaleString('en-IN')}` }]
-        : []),
-      { label: 'Issue Dates', value: enrichedLive?.dates || 'TBA' },
-      { label: 'Listing Date', value: enrichedLive?.listingDate || 'TBA' },
-      { label: 'Listing Exchanges', value: category === 'SME' ? 'NSE SME / BSE SME' : 'NSE, BSE' },
-    ];
-
-    const lotSizes = buildSebiLotRows(enrichedLive?.priceHigh ?? null, lotSize, category);
-
-    const issueBreakdownRows: string[][] = [];
-    if (issueSizeCr) issueBreakdownRows.push(['Total Issue Size', `₹${issueSizeCr.toLocaleString('en-IN')} Cr`]);
-    if (freshMatch) issueBreakdownRows.push(['Fresh Issue (Company Proceeds)', `₹${freshMatch[1]} Cr`]);
-    if (ofsMatch) issueBreakdownRows.push(['Offer for Sale (Existing Shareholders)', `₹${ofsMatch[1]} Cr`]);
-
-    const payload: NativeIpoDetailPayload = {
-      ok: true,
-      name: displayName,
-      title: `${displayName} IPO — PredictX Research Dossier`,
-      sourceSite: 'PredictX IPO Desk',
-      fetchedAt: new Date().toISOString(),
-      summary: aboutParagraphs[0],
-      prospectusUrl,
-      liveFeedMatch: enrichedLive,
-      details,
-      timeline:
-        timeline.length > 0
-          ? timeline
-          : buildFallbackPayload(displayName, enrichedLive).timeline,
-      lotSizeNote:
-        lotSizes.length > 0 && lotSize
-          ? `Minimum application lot is ${lotSize.toLocaleString('en-IN')} shares (${lotSizes[0].amount}) at the upper band.`
-          : undefined,
-      lotSizes,
-      reservationSummary: subscriptionTable
-        ? 'Live Category Quota, Bid Volume & Subscription Breakdown'
-        : `Standard SEBI ${category} Share Reservation Structure`,
-      reservation: subscriptionTable || buildStandardSebiReservation(category),
-      about: {
-        sector: enrichedLive?.sector,
-        paragraphs: aboutParagraphs,
-        strengths,
-        risks,
-      },
-      objectives,
-      financialsSummary: financials ? 'Restated Balance Sheet & Cash Flow (₹ Crores)' : undefined,
-      financials,
-      kpis: shareholding,
-      valuation:
-        issueBreakdownRows.length > 0
-          ? { headers: ['Issue Structure Component', 'Value'], rows: issueBreakdownRows }
-          : null,
-      peers,
-      leadManagers: [],
-      registrar: null,
-    };
-
-    detailCache.set(cacheKey, { at: Date.now(), data: payload });
-    return payload;
-  } catch {
-    const fallback = buildFallbackPayload(displayName, liveMatch);
-    detailCache.set(cacheKey, { at: Date.now(), data: fallback });
-    return fallback;
-  }
+  const fallback = buildFallbackPayload(displayName, liveMatch);
+  detailCache.set(cacheKey, { at: Date.now(), data: fallback });
+  return fallback;
 }
