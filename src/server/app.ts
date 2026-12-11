@@ -9,7 +9,7 @@ import { createRateLimiter, rateLimitByIp } from './rateLimit.js';
 import { registerNewsSummary } from './newsSummary.js';
 import { registerGlobalMarkets } from './globalMarkets.js';
 import { getLiveIpos } from './ipo.js';
-import { fetchInvestorgainIpoDetail } from './investorgainDetail.js';
+import { fetchNativeIpoDetail } from './ipoDetail.js';
 import { getIpoPostListingHistory } from './ipoPostListing.js';
 import { analyzeIpoCompanyDetails, predictIposBatchWithAI } from './ipoAiPredictor.js';
 import {
@@ -1930,27 +1930,25 @@ apiRouter.get('/ipo/live', async (req: Request, res: Response) => {
   }
 });
 
-apiRouter.get('/ipo/investorgain-detail', async (req: Request, res: Response) => {
+apiRouter.get('/ipo/detail', async (req: Request, res: Response) => {
   const name = typeof req.query.name === 'string' ? req.query.name.trim() : undefined;
   const slug = typeof req.query.slug === 'string' ? req.query.slug.trim() : undefined;
-  const detailUrl = typeof req.query.url === 'string' ? req.query.url.trim() : undefined;
   const force = req.query.force === '1';
 
-  if (!name && !slug && !detailUrl) {
-    res.status(400).json({ ok: false, error: 'Provide name, slug, or url query parameter' });
+  if (!name && !slug) {
+    res.status(400).json({ ok: false, error: 'Provide name or slug query parameter' });
     return;
   }
 
   try {
-    const payload = await fetchInvestorgainIpoDetail({ name, slug, detailUrl, force });
+    const payload = await fetchNativeIpoDetail({ name, slug, force });
     res.json(payload);
   } catch (e: any) {
     res.status(502).json({
       ok: false,
       name: name || slug || 'IPO',
-      sourceSite: 'InvestorGain.com',
-      sourceUrl: detailUrl || 'https://www.investorgain.com/report/live-ipo-gmp/331/',
-      error: e?.message || 'Failed to fetch InvestorGain IPO details',
+      sourceSite: 'PredictX IPO Desk',
+      error: e?.message || 'Failed to load PredictX IPO details',
     });
   }
 });

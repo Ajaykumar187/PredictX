@@ -76,6 +76,7 @@ interface IPOAIPrediction {
 interface LiveIPO {
   name: string;
   slug?: string;
+  symbol?: string;
   sector?: string;
   status: 'Upcoming' | 'Open' | 'Listed' | 'Closed' | 'Unknown';
   category: 'Mainboard' | 'SME';
@@ -97,7 +98,6 @@ interface LiveIPO {
   qibSubX: number | null;
   niiSubX: number | null;
   retailSubX: number | null;
-  detailUrl?: string;
   sources: string[];
 }
 
@@ -746,20 +746,14 @@ export const IPOPredictorPage: React.FC = () => {
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
             <Rocket className="w-5 h-5 text-blue-600 dark:text-blue-400" />
-            <span>AI IPO Research Desk, Sector Demand &amp; InvestorGain Issue Hub</span>
+            <span>PredictX IPO Intelligence Hub &amp; Sector Demand Desk</span>
           </h3>
-          <a
-            href="https://www.investorgain.com/report/live-ipo-gmp/331/"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 dark:text-emerald-400 hover:underline whitespace-nowrap"
-          >
-            <span>Live Data Source: InvestorGain.com</span>
-            <ExternalLink className="w-3 h-3" />
-          </a>
+          <span className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-400 whitespace-nowrap">
+            Live Exchange &amp; DRHP Feed
+          </span>
         </div>
         <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-          Compare live <strong>Sector Demand</strong> for <strong>Short-Term (Listing Gains)</strong> vs <strong>Long-Term (Wealth Creation)</strong> IPOs. Click any IPO to open its dedicated full-page InvestorGain-style report — with live official issue specs, tentative timetable, lot sizes, share reservation, restated financials, KPIs, DRHP peer comparison, positives/negatives, Bull/Bear case, and post-listing performance chart.
+          Compare live <strong>Sector Demand</strong> for <strong>Short-Term (Listing Gains)</strong> vs <strong>Long-Term (Wealth Creation)</strong> IPOs. Click any IPO to open its dedicated PredictX full-page research report — with live exchange issue specs, tentative timetable, SEBI lot sizes, share reservation, restated financials, peer comparison, positives/negatives, Bull/Bear case, and post-listing performance chart.
         </p>
       </div>
 
@@ -780,9 +774,9 @@ export const IPOPredictorPage: React.FC = () => {
       >
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h4 className="text-sm font-bold text-slate-900 dark:text-white">Live IPO List</h4>
+            <h4 className="text-sm font-bold text-slate-900 dark:text-white">Live IPO Calendar &amp; Subscriptions</h4>
             <p className="text-[11px] text-slate-500 dark:text-slate-400">
-              Click any IPO row to open its full InvestorGain-style IPO detail page · Live feed sourced from InvestorGain.com
+              Click any IPO row to open its full PredictX IPO detail dossier · Live Mainboard &amp; SME exchange feed
             </p>
           </div>
           <div className="flex items-center gap-2">
@@ -1257,7 +1251,6 @@ export const IPOPredictorPage: React.FC = () => {
                                 qibSubX={i.qibSubX}
                                 niiSubX={i.niiSubX}
                                 retailSubX={i.retailSubX}
-                                detailUrl={i.detailUrl}
                                 onLoadDetails={(force) => triggerDetailsFetch(Boolean(force))}
                               />
 
@@ -2024,7 +2017,6 @@ export const IPOPredictorPage: React.FC = () => {
                   qibSubX={qibSub || matchedLive?.qibSubX || null}
                   niiSubX={niiSub || matchedLive?.niiSubX || null}
                   retailSubX={retailSub || matchedLive?.retailSubX || null}
-                  detailUrl={matchedLive?.detailUrl}
                   onLoadDetails={(force) =>
                     void loadCompanyDetails(
                       {

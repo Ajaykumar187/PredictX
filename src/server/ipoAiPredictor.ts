@@ -847,7 +847,7 @@ const COMPANY_DETAIL_SCHEMA = {
   ],
 };
 
-const COMPANY_DETAIL_SYSTEM_INSTRUCTION = `You are a senior Indian equity research and IPO DRHP/RHP analyst (in the style of InvestorGain / Chittorgarh IPO reports).
+const COMPANY_DETAIL_SYSTEM_INSTRUCTION = `You are a senior Indian equity research and IPO DRHP/RHP analyst for the PredictX IPO Research Desk.
 Given an Indian IPO company name and its live issue parameters, use Google Search to research the company's real business profile, DRHP/RHP issue details (face value, Fresh vs OFS split, registrar, lead managers, allotment/refund/demat dates), financials, IPO use of funds, structured peer comparison table (IPO company + 3–4 listed Indian peers with P/E, ROE/RoNW, Revenue ₹ Cr, PAT margin), Short-Term vs Long-Term horizon verdict, competitive strengths (Positives), key risks/red flags (Negatives), and distinct Bull vs Bear investment arguments (company competitive advantages/moats versus external industry threats/headwinds).
 Rules:
 - Be objective, thorough, and balanced: give investors both the genuine strengths (Positives) and the real risks/weaknesses (Negatives), plus a sharp Bull Case (competitive advantages, moats, structural tailwinds) vs Bear Case (industry threats, rival intensity, regulatory/cyclical disruption).
@@ -1141,7 +1141,7 @@ export async function analyzeIpoCompanyDetails(
     ...(ipo.debtToEquity != null ? { userDebtToEquity: ipo.debtToEquity } : {}),
   };
 
-  const prompt = `Prepare a comprehensive InvestorGain-style Indian IPO Company Dossier covering:
+  const prompt = `Prepare a comprehensive PredictX Indian IPO Company Dossier covering:
 1. Detailed company business overview, business model, core products/services, and IPO objectives (use of proceeds).
 2. Complete IPO Issue Details & Schedule (face value, book built vs fixed price, Fresh Issue vs OFS split, listing exchanges, registrar, lead managers, allotment / refund / demat credit dates).
 3. Financial snapshot (revenue trend, profitability/margins, debt & cash flows, valuation vs peers).

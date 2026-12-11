@@ -123,7 +123,6 @@ interface IpoCompanyDetailsPanelProps {
   qibSubX?: number | null;
   niiSubX?: number | null;
   retailSubX?: number | null;
-  detailUrl?: string;
   onLoadDetails: (force?: boolean) => void;
 }
 
@@ -208,7 +207,6 @@ export const IpoCompanyDetailsPanel: React.FC<IpoCompanyDetailsPanelProps> = ({
   qibSubX = null,
   niiSubX = null,
   retailSubX = null,
-  detailUrl,
   onLoadDetails,
 }) => {
   const [activeTab, setActiveTab] = useState<DetailTab>('all');
@@ -298,17 +296,6 @@ export const IpoCompanyDetailsPanel: React.FC<IpoCompanyDetailsPanelProps> = ({
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
-          {detailUrl && (
-            <a
-              href={detailUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="h-8 inline-flex items-center gap-1 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-[11px] font-semibold text-blue-600 dark:text-blue-400 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap"
-            >
-              <ExternalLink className="w-3 h-3 shrink-0" />
-              <span>InvestorGain</span>
-            </a>
-          )}
           <button
             type="button"
             onClick={() => onLoadDetails(Boolean(details))}
@@ -381,7 +368,6 @@ export const IpoCompanyDetailsPanel: React.FC<IpoCompanyDetailsPanelProps> = ({
         />
       )}
 
-      {/* Short-Term vs Long-Term Horizon Verdict */}
       {details && horizonVerdict && activeTab === 'all' && (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5 pt-2">
           <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-800/30 p-3.5 space-y-1.5">
@@ -416,7 +402,7 @@ export const IpoCompanyDetailsPanel: React.FC<IpoCompanyDetailsPanelProps> = ({
         </div>
       )}
 
-      {/* InvestorGain-Style IPO Issue Details, Schedule & SEBI Lot Size Calculator */}
+      {/* PredictX IPO Issue Details, Schedule & SEBI Lot Size Calculator */}
       {showSection('issue') && (
         <div className="pt-4 border-t border-slate-100 dark:border-slate-800 space-y-4">
           <div className="flex items-center justify-between gap-2">

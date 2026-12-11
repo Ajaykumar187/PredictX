@@ -24,6 +24,7 @@ import {
   Globe,
   Phone,
   Mail,
+  FileText,
 } from 'lucide-react';
 import { IpoPostListingSparkline } from './IpoPostListingSparkline';
 import type { IPOCompanyDetailAnalysis } from './IpoCompanyDetailsPanel';
@@ -32,6 +33,7 @@ import type { IPOHorizonTag } from './IpoSectorDemandPanel';
 export interface LiveIPOForDetailPage {
   name: string;
   slug?: string;
+  symbol?: string;
   sector?: string;
   status: 'Upcoming' | 'Open' | 'Listed' | 'Closed' | 'Unknown';
   category: 'Mainboard' | 'SME';
@@ -48,7 +50,6 @@ export interface LiveIPOForDetailPage {
   openDate?: string;
   closeDate?: string;
   listingDate?: string;
-  detailUrl?: string;
   subscriptionX: number | null;
   qibSubX: number | null;
   niiSubX: number | null;
@@ -56,38 +57,39 @@ export interface LiveIPOForDetailPage {
   sources: string[];
 }
 
-interface InvestorGainTableData {
+interface NativeIpoTableData {
   headers: string[];
   rows: string[][];
 }
 
-interface InvestorGainDetailPayload {
+interface NativeIpoDetailPayload {
   ok: boolean;
   name: string;
   title: string;
-  sourceSite: 'InvestorGain.com';
-  sourceUrl: string;
+  sourceSite: 'PredictX IPO Desk';
   fetchedAt: string;
   lastUpdated?: string;
   summary?: string;
+  prospectusUrl?: string;
   liveFeedMatch?: LiveIPOForDetailPage | null;
   details: Array<{ label: string; value: string }>;
   timeline: Array<{ event: string; date: string; active: boolean }>;
   lotSizeNote?: string;
   lotSizes: Array<{ category: string; amount: string; lots: string; shares: string }>;
   reservationSummary?: string;
-  reservation: InvestorGainTableData | null;
+  reservation: NativeIpoTableData | null;
   about: {
     sector?: string;
     incorporated?: string;
     paragraphs: string[];
     strengths: string[];
+    risks?: string[];
   };
-  objectives: InvestorGainTableData | null;
+  objectives: NativeIpoTableData | null;
   financialsSummary?: string;
-  financials: InvestorGainTableData | null;
-  kpis: InvestorGainTableData | null;
-  valuation: InvestorGainTableData | null;
+  financials: NativeIpoTableData | null;
+  kpis: NativeIpoTableData | null;
+  valuation: NativeIpoTableData | null;
   peers: Array<{
     company: string;
     isSubjectIpo: boolean;
@@ -191,17 +193,17 @@ function buildFallbackLotRows(
 }
 
 const SECTION_LINKS = [
-  { id: 'ig-details', label: 'IPO Details' },
-  { id: 'ig-timeline', label: 'Timeline' },
-  { id: 'ig-subscription', label: 'Subscription' },
-  { id: 'ig-lotsize', label: 'Lot Size' },
-  { id: 'ig-reservation', label: 'Reservation' },
-  { id: 'ig-financials', label: 'Financials & KPIs' },
-  { id: 'ig-peers', label: 'Peer Comparison' },
-  { id: 'ig-objectives', label: 'Objectives' },
-  { id: 'ig-analysis', label: 'Strengths & Bull/Bear' },
-  { id: 'ig-postlisting', label: 'Post-Listing Chart' },
-  { id: 'ig-registrar', label: 'Registrar & Lead Mgr' },
+  { id: 'ipo-details', label: 'IPO Details' },
+  { id: 'ipo-timeline', label: 'Timeline' },
+  { id: 'ipo-subscription', label: 'Subscription' },
+  { id: 'ipo-lotsize', label: 'Lot Size' },
+  { id: 'ipo-reservation', label: 'Reservation' },
+  { id: 'ipo-financials', label: 'Financials & Structure' },
+  { id: 'ipo-peers', label: 'Peer Comparison' },
+  { id: 'ipo-objectives', label: 'Objectives' },
+  { id: 'ipo-analysis', label: 'Strengths & Bull/Bear' },
+  { id: 'ipo-postlisting', label: 'Post-Listing Chart' },
+  { id: 'ipo-registrar', label: 'Registrar & Lead Mgr' },
 ] as const;
 
 export const IpoDetailPage: React.FC<IpoDetailPageProps> = ({
@@ -216,14 +218,27 @@ export const IpoDetailPage: React.FC<IpoDetailPageProps> = ({
   onBack,
   onPredict,
 }) => {
-  const [igData, setIgData] = useState<InvestorGainDetailPayload | null>(null);
-  const [igLoading, setIgLoading] = useState(true);
-  const [igError, setIgError] = useState<string | null>(null);
-  const [activeNav, setActiveNav] = useState<string>('ig-details');
+  const [ipoDetail, setIpoDetail] = useState<NativeIpoDetailPayload | null>(null);
+  const [detailLoading, setDetailLoading] = useState(true);
+  const [detailError, setDetailError] = useState<string | null>(null);
+  const [activeNav, setActiveNav] = useState<string>('ipo-details');
   const [argFilter, setArgFilter] = useState<'both' | 'bull' | 'bear'>('both');
 
   const resolvedIpo: LiveIPOForDetailPage = useMemo(() => {
-    const base = ipo || igData?.liveFeedMatch;
+    const match = ipoDetail?.liveFeedMatch;
+    if (ipo && match) {
+      return {
+        ...ipo,
+        symbol: ipo.symbol || match.symbol,
+        issueSizeCr: match.issueSizeCr ?? ipo.issueSizeCr,
+        lotSize: match.lotSize ?? ipo.lotSize,
+        subscriptionX: match.subscriptionX ?? ipo.subscriptionX,
+        qibSubX: match.qibSubX ?? ipo.qibSubX,
+        niiSubX: match.niiSubX ?? ipo.niiSubX,
+        retailSubX: match.retailSubX ?? ipo.retailSubX,
+      };
+    }
+    const base = match || ipo;
     if (base) return base;
     const prettyName = slug
       .split('-')
@@ -231,9 +246,9 @@ export const IpoDetailPage: React.FC<IpoDetailPageProps> = ({
       .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
       .join(' ');
     return {
-      name: igData?.name || prettyName || 'IPO Details',
+      name: ipoDetail?.name || prettyName || 'IPO Details',
       slug,
-      sector: igData?.about?.sector,
+      sector: ipoDetail?.about?.sector,
       status: 'Unknown',
       category: 'Mainboard',
       priceLow: null,
@@ -241,47 +256,43 @@ export const IpoDetailPage: React.FC<IpoDetailPageProps> = ({
       issueSizeCr: null,
       lotSize: null,
       dates: '',
-      detailUrl: igData?.sourceUrl,
       subscriptionX: null,
       qibSubX: null,
       niiSubX: null,
       retailSubX: null,
-      sources: ['investorgain.com'],
+      sources: ['PredictX IPO Desk'],
     };
-  }, [ipo, igData, slug]);
+  }, [ipo, ipoDetail, slug]);
 
-  const fetchLiveInvestorgain = async (force = false) => {
-    setIgLoading(true);
-    setIgError(null);
+  const fetchNativeDetail = async (force = false) => {
+    setDetailLoading(true);
+    setDetailError(null);
     try {
       const qs = new URLSearchParams();
       if (ipo?.name) qs.set('name', ipo.name);
       if (slug) qs.set('slug', slug);
-      if (ipo?.detailUrl) qs.set('url', ipo.detailUrl);
       if (force) qs.set('force', '1');
-      const res = await fetch(`/api/ipo/investorgain-detail?${qs.toString()}`);
-      const json: InvestorGainDetailPayload = await res.json();
-      setIgData(json);
+      const res = await fetch(`/api/ipo/detail?${qs.toString()}`);
+      const json: NativeIpoDetailPayload = await res.json();
+      setIpoDetail(json);
       if (!json.ok && json.error) {
-        setIgError(json.error);
+        setDetailError(json.error);
       }
     } catch (e: any) {
-      setIgError(e?.message || 'Unable to load live data from InvestorGain.com');
+      setDetailError(e?.message || 'Unable to load live IPO details');
     } finally {
-      setIgLoading(false);
+      setDetailLoading(false);
     }
   };
 
   useEffect(() => {
-    void fetchLiveInvestorgain(false);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [slug, ipo?.detailUrl, ipo?.name]);
+    void fetchNativeDetail(false);
+  }, [slug, ipo?.name]);
 
   useEffect(() => {
     if (resolvedIpo.name && resolvedIpo.name !== 'IPO Details' && !aiDetails && !aiLoading && !aiError) {
       onLoadAiDetails(resolvedIpo, false);
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [resolvedIpo.name]);
 
   const jumpToSection = (id: string) => {
@@ -292,14 +303,10 @@ export const IpoDetailPage: React.FC<IpoDetailPageProps> = ({
     }
   };
 
-  const canonicalSourceUrl =
-    igData?.sourceUrl ||
-    resolvedIpo.detailUrl ||
-    'https://www.investorgain.com/report/live-ipo-gmp/331/';
-
   const displayDetails = useMemo(() => {
-    if (igData?.details && igData.details.length > 0) return igData.details;
+    if (ipoDetail?.details && ipoDetail.details.length > 0) return ipoDetail.details;
     const rows: Array<{ label: string; value: string }> = [
+      ...(resolvedIpo.symbol ? [{ label: 'Exchange Symbol', value: resolvedIpo.symbol }] : []),
       { label: 'IPO Category', value: `${resolvedIpo.category} IPO` },
       { label: 'Issue Price Band', value: fmtPriceBand(resolvedIpo.priceLow, resolvedIpo.priceHigh) },
       {
@@ -314,10 +321,10 @@ export const IpoDetailPage: React.FC<IpoDetailPageProps> = ({
       { label: 'Listing Date', value: resolvedIpo.listingDate || 'TBA' },
     ];
     return rows;
-  }, [igData, resolvedIpo]);
+  }, [ipoDetail, resolvedIpo]);
 
   const displayTimeline = useMemo(() => {
-    if (igData?.timeline && igData.timeline.length > 0) return igData.timeline;
+    if (ipoDetail?.timeline && ipoDetail.timeline.length > 0) return ipoDetail.timeline;
     return [
       { event: 'IPO Open Date', date: resolvedIpo.openDate || resolvedIpo.dates || 'TBA', active: resolvedIpo.status !== 'Upcoming' },
       { event: 'IPO Close Date', date: resolvedIpo.closeDate || 'TBA', active: resolvedIpo.status === 'Closed' || resolvedIpo.status === 'Listed' },
@@ -326,23 +333,23 @@ export const IpoDetailPage: React.FC<IpoDetailPageProps> = ({
       { event: 'Credit to Demat', date: aiDetails?.issueMetadata?.dematCreditDate || 'TBA', active: resolvedIpo.status === 'Listed' },
       { event: 'Listing Date', date: resolvedIpo.listingDate || 'TBA', active: resolvedIpo.status === 'Listed' },
     ];
-  }, [igData, resolvedIpo, aiDetails]);
+  }, [ipoDetail, resolvedIpo, aiDetails]);
 
   const displayLotSizes = useMemo(() => {
-    if (igData?.lotSizes && igData.lotSizes.length > 0) return igData.lotSizes;
+    if (ipoDetail?.lotSizes && ipoDetail.lotSizes.length > 0) return ipoDetail.lotSizes;
     return buildFallbackLotRows(resolvedIpo.priceHigh, resolvedIpo.lotSize, resolvedIpo.category);
-  }, [igData, resolvedIpo]);
+  }, [ipoDetail, resolvedIpo]);
 
   const peerMetricColumns = useMemo(() => {
-    if (!igData?.peers || igData.peers.length === 0) return [];
+    if (!ipoDetail?.peers || ipoDetail.peers.length === 0) return [];
     const cols: string[] = [];
-    for (const p of igData.peers) {
+    for (const p of ipoDetail.peers) {
       for (const m of p.metrics) {
         if (!cols.includes(m.label)) cols.push(m.label);
       }
     }
     return cols;
-  }, [igData]);
+  }, [ipoDetail]);
 
   const minCapital =
     displayLotSizes[0]?.amount ||
@@ -361,7 +368,7 @@ export const IpoDetailPage: React.FC<IpoDetailPageProps> = ({
     ...subscriptionRows.map((r) => (typeof r.value === 'number' && r.value > 0 ? r.value : 0))
   );
 
-  const sectorDisplay = igData?.about?.sector || resolvedIpo.sector || aiDetails?.sector || 'Indian Equities';
+  const sectorDisplay = ipoDetail?.about?.sector || resolvedIpo.sector || aiDetails?.sector || 'Indian Equities';
 
   const bullList = aiDetails?.bullCase || [];
   const bearList = aiDetails?.bearCase || [];
@@ -380,7 +387,7 @@ export const IpoDetailPage: React.FC<IpoDetailPageProps> = ({
           </button>
           <nav aria-label="Breadcrumb" className="hidden sm:flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400 truncate">
             <button type="button" onClick={onBack} className="hover:text-slate-900 dark:hover:text-white cursor-pointer">
-              IPO Dashboard
+              PredictX IPO Hub
             </button>
             <span aria-hidden="true">/</span>
             <span className="font-semibold text-slate-800 dark:text-slate-100 truncate">
@@ -390,26 +397,28 @@ export const IpoDetailPage: React.FC<IpoDetailPageProps> = ({
         </div>
 
         <div className="flex items-center gap-2 shrink-0 flex-wrap">
-          <a
-            href={canonicalSourceUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-emerald-200 dark:border-emerald-500/35 bg-emerald-50/70 dark:bg-emerald-500/10 text-xs font-semibold text-emerald-800 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-500/20 transition-colors whitespace-nowrap shrink-0"
-          >
-            <Globe className="w-3.5 h-3.5" />
-            <span>Verify on InvestorGain.com</span>
-            <ExternalLink className="w-3 h-3" />
-          </a>
+          {ipoDetail?.prospectusUrl && (
+            <a
+              href={ipoDetail.prospectusUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
+            >
+              <FileText className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+              <span>RHP / DRHP PDF</span>
+              <ExternalLink className="w-3 h-3" />
+            </a>
+          )}
           <button
             type="button"
             onClick={() => {
-              void fetchLiveInvestorgain(true);
+              void fetchNativeDetail(true);
               onLoadAiDetails(resolvedIpo, true);
             }}
-            disabled={igLoading}
+            disabled={detailLoading}
             className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap shrink-0"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${igLoading ? 'animate-spin' : ''}`} />
+            <RefreshCw className={`w-3.5 h-3.5 ${detailLoading ? 'animate-spin' : ''}`} />
             <span>Refresh Live</span>
           </button>
           <button
@@ -426,9 +435,16 @@ export const IpoDetailPage: React.FC<IpoDetailPageProps> = ({
       <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 sm:p-6 space-y-4">
         <div className="space-y-1.5">
           <div className="flex flex-wrap items-baseline justify-between gap-2">
-            <h1 className="text-xl sm:text-2xl font-extrabold tracking-tight text-slate-900 dark:text-white text-balance">
-              {igData?.title || `${resolvedIpo.name} ${resolvedIpo.category === 'SME' ? 'SME ' : ''}IPO Details`}
-            </h1>
+            <div className="flex flex-wrap items-baseline gap-2.5">
+              <h1 className="text-xl sm:text-2xl font-extrabold tracking-tight text-slate-900 dark:text-white text-balance">
+                {resolvedIpo.name} {resolvedIpo.category === 'SME' ? 'SME ' : ''}IPO
+              </h1>
+              {resolvedIpo.symbol && (
+                <span className="text-xs font-mono font-bold text-slate-500 dark:text-slate-400">
+                  {resolvedIpo.symbol}
+                </span>
+              )}
+            </div>
             <span
               className={`text-xs font-bold ${
                 resolvedIpo.status === 'Open'
@@ -457,29 +473,15 @@ export const IpoDetailPage: React.FC<IpoDetailPageProps> = ({
               </>
             )}
             <span aria-hidden="true">·</span>
-            <span>
-              Source:{' '}
-              <a
-                href={canonicalSourceUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="font-semibold text-emerald-700 dark:text-emerald-400 hover:underline"
-              >
-                InvestorGain.com
-              </a>
+            <span className="font-semibold text-emerald-700 dark:text-emerald-400">
+              PredictX IPO Desk
             </span>
-            {igData?.lastUpdated && (
-              <>
-                <span aria-hidden="true">·</span>
-                <span className="font-mono tabular-nums">Updated {igData.lastUpdated}</span>
-              </>
-            )}
           </div>
         </div>
 
-        {igData?.summary && (
+        {ipoDetail?.summary && (
           <p className="text-xs sm:text-[13px] text-slate-600 dark:text-slate-300 leading-relaxed">
-            {igData.summary}
+            {ipoDetail.summary}
           </p>
         )}
 
@@ -490,7 +492,9 @@ export const IpoDetailPage: React.FC<IpoDetailPageProps> = ({
               {fmtPriceBand(resolvedIpo.priceLow, resolvedIpo.priceHigh)}
             </div>
             <div className="text-[11px] text-slate-500 dark:text-slate-400">
-              {displayDetails.find((d) => /face value/i.test(d.label))?.value || 'Per Equity Share'}
+              {displayDetails.find((d) => /face value/i.test(d.label))?.value ||
+                aiDetails?.issueMetadata?.faceValue ||
+                'Per Equity Share'}
             </div>
           </div>
 
@@ -554,26 +558,25 @@ export const IpoDetailPage: React.FC<IpoDetailPageProps> = ({
         </div>
       </div>
 
-      {igError && (
+      {detailError && (
         <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 rounded-xl border border-amber-200 dark:border-amber-500/35 bg-amber-50/70 dark:bg-amber-500/10 text-xs text-amber-800 dark:text-amber-200">
           <div className="flex items-center gap-2">
             <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
             <span>
-              Live InvestorGain page notice: {igError}. Showing verified feed &amp; DRHP details below.
+              Live filing sync notice: {detailError}. Displaying available exchange &amp; DRHP details below.
             </span>
           </div>
-          <a
-            href={canonicalSourceUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="font-semibold underline whitespace-nowrap"
+          <button
+            type="button"
+            onClick={() => void fetchNativeDetail(true)}
+            className="font-semibold underline whitespace-nowrap cursor-pointer"
           >
-            Open InvestorGain.com
-          </a>
+            Retry Sync
+          </button>
         </div>
       )}
 
-      {igLoading && !igData && (
+      {detailLoading && !ipoDetail && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-5" aria-busy="true">
           <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 space-y-3 animate-pulse">
             <div className="h-4 w-40 bg-slate-200 dark:bg-slate-700 rounded" />
@@ -592,7 +595,7 @@ export const IpoDetailPage: React.FC<IpoDetailPageProps> = ({
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
         <section
-          id="ig-details"
+          id="ipo-details"
           className="lg:col-span-7 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 space-y-3 scroll-mt-20"
         >
           <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-100 dark:border-slate-800">
@@ -600,7 +603,7 @@ export const IpoDetailPage: React.FC<IpoDetailPageProps> = ({
               <Landmark className="w-4 h-4 text-blue-600 dark:text-blue-400" />
               <span>{resolvedIpo.name} IPO Details</span>
             </h2>
-            <span className="text-[11px] text-slate-500 dark:text-slate-400">Source: InvestorGain.com</span>
+            <span className="text-[11px] text-slate-500 dark:text-slate-400">Exchange &amp; RHP Specifications</span>
           </div>
 
           <div className="overflow-x-auto">
@@ -622,7 +625,7 @@ export const IpoDetailPage: React.FC<IpoDetailPageProps> = ({
         </section>
 
         <section
-          id="ig-timeline"
+          id="ipo-timeline"
           className="lg:col-span-5 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 space-y-3 scroll-mt-20"
         >
           <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-100 dark:border-slate-800">
@@ -630,7 +633,7 @@ export const IpoDetailPage: React.FC<IpoDetailPageProps> = ({
               <Calendar className="w-4 h-4 text-blue-600 dark:text-blue-400" />
               <span>IPO Tentative Timeline</span>
             </h2>
-            <span className="text-[11px] text-slate-500 dark:text-slate-400">InvestorGain Calendar</span>
+            <span className="text-[11px] text-slate-500 dark:text-slate-400">Issue Schedule</span>
           </div>
 
           <ol className="space-y-3 pt-1">
@@ -660,7 +663,7 @@ export const IpoDetailPage: React.FC<IpoDetailPageProps> = ({
       </div>
 
       <section
-        id="ig-subscription"
+        id="ipo-subscription"
         className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 space-y-4 scroll-mt-20"
       >
         <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-100 dark:border-slate-800">
@@ -671,7 +674,7 @@ export const IpoDetailPage: React.FC<IpoDetailPageProps> = ({
           <div className="flex items-center gap-2 text-[11px] text-slate-500 dark:text-slate-400">
             <span>{resolvedIpo.hasAnchorBook ? 'Anchor Book Backed' : 'Anchor Status Pending'}</span>
             <span aria-hidden="true">·</span>
-            <span>InvestorGain Live Subscription</span>
+            <span>Exchange Bid Book</span>
           </div>
         </div>
 
@@ -721,7 +724,7 @@ export const IpoDetailPage: React.FC<IpoDetailPageProps> = ({
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
         <section
-          id="ig-lotsize"
+          id="ipo-lotsize"
           className="lg:col-span-6 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 space-y-3 scroll-mt-20"
         >
           <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-100 dark:border-slate-800">
@@ -729,11 +732,11 @@ export const IpoDetailPage: React.FC<IpoDetailPageProps> = ({
               <Layers className="w-4 h-4 text-blue-600 dark:text-blue-400" />
               <span>IPO Lot Size &amp; Investor Application</span>
             </h2>
-            <span className="text-[11px] text-slate-500 dark:text-slate-400">InvestorGain Lot Table</span>
+            <span className="text-[11px] text-slate-500 dark:text-slate-400">SEBI Lot Tiers</span>
           </div>
 
-          {igData?.lotSizeNote && (
-            <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">{igData.lotSizeNote}</p>
+          {ipoDetail?.lotSizeNote && (
+            <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">{ipoDetail.lotSizeNote}</p>
           )}
 
           {displayLotSizes.length > 0 ? (
@@ -775,29 +778,29 @@ export const IpoDetailPage: React.FC<IpoDetailPageProps> = ({
         </section>
 
         <section
-          id="ig-reservation"
+          id="ipo-reservation"
           className="lg:col-span-6 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 space-y-3 scroll-mt-20"
         >
           <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-100 dark:border-slate-800">
             <h2 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
               <Briefcase className="w-4 h-4 text-blue-600 dark:text-blue-400" />
-              <span>IPO Issue Reservation</span>
+              <span>IPO Issue Reservation &amp; Bid Summary</span>
             </h2>
             <span className="text-[11px] text-slate-500 dark:text-slate-400">Share Quota Allocation</span>
           </div>
 
-          {igData?.reservationSummary && (
+          {ipoDetail?.reservationSummary && (
             <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-              {igData.reservationSummary}
+              {ipoDetail.reservationSummary}
             </p>
           )}
 
-          {igData?.reservation && igData.reservation.rows.length > 0 ? (
+          {ipoDetail?.reservation && ipoDetail.reservation.rows.length > 0 ? (
             <div className="overflow-x-auto">
               <table className="w-full text-xs">
                 <thead>
                   <tr className="text-left text-slate-500 dark:text-slate-400 border-b border-slate-100 dark:border-slate-800">
-                    {igData.reservation.headers.map((h, i) => (
+                    {ipoDetail.reservation.headers.map((h, i) => (
                       <th key={i} className={`py-2 px-2 font-semibold ${i > 0 ? 'text-right' : 'pl-0'}`}>
                         {h}
                       </th>
@@ -805,7 +808,7 @@ export const IpoDetailPage: React.FC<IpoDetailPageProps> = ({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {igData.reservation.rows.map((row, rIdx) => (
+                  {ipoDetail.reservation.rows.map((row, rIdx) => (
                     <tr key={rIdx} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
                       {row.map((cell, cIdx) => (
                         <td
@@ -826,38 +829,38 @@ export const IpoDetailPage: React.FC<IpoDetailPageProps> = ({
             </div>
           ) : (
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Standard SEBI allocation applies (Mainboard: up to 50% QIB, 15% NII, 35% Retail; SME: 50% NII, 50% Retail unless QIB tranche is included). Exact share quotas appear once published in the RHP on InvestorGain.com.
+              Standard SEBI allocation applies (Mainboard: up to 50% QIB, 15% NII, 35% Retail; SME: 50% NII, 50% Retail unless QIB tranche is included).
             </p>
           )}
         </section>
       </div>
 
       <section
-        id="ig-financials"
+        id="ipo-financials"
         className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 space-y-5 scroll-mt-20"
       >
         <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-100 dark:border-slate-800">
           <h2 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
             <BarChart3 className="w-4 h-4 text-blue-600 dark:text-blue-400" />
-            <span>Company Financials (Restated Consolidated) &amp; Key Performance Indicators</span>
+            <span>Company Financials (Restated) &amp; Issue Structure</span>
           </h2>
           <span className="text-[11px] text-slate-500 dark:text-slate-400">
-            Figures in ₹ Cr · Source: InvestorGain.com (DRHP / RHP)
+            Figures in ₹ Cr · DRHP / RHP Filings
           </span>
         </div>
 
-        {igData?.financialsSummary && (
+        {ipoDetail?.financialsSummary && (
           <p className="text-xs text-slate-700 dark:text-slate-200 leading-relaxed font-medium">
-            {igData.financialsSummary}
+            {ipoDetail.financialsSummary}
           </p>
         )}
 
-        {igData?.financials && igData.financials.rows.length > 0 ? (
+        {ipoDetail?.financials && ipoDetail.financials.rows.length > 0 ? (
           <div className="overflow-x-auto">
             <table className="w-full text-xs">
               <thead>
                 <tr className="text-left text-slate-500 dark:text-slate-400 border-b border-slate-200 dark:border-slate-700">
-                  {igData.financials.headers.map((h, i) => (
+                  {ipoDetail.financials.headers.map((h, i) => (
                     <th key={i} className={`py-2.5 px-2.5 font-semibold whitespace-nowrap ${i > 0 ? 'text-right font-mono tabular-nums' : 'pl-0'}`}>
                       {h}
                     </th>
@@ -865,7 +868,7 @@ export const IpoDetailPage: React.FC<IpoDetailPageProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                {igData.financials.rows.map((row, rIdx) => (
+                {ipoDetail.financials.rows.map((row, rIdx) => (
                   <tr key={rIdx} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
                     {row.map((cell, cIdx) => (
                       <td
@@ -905,22 +908,22 @@ export const IpoDetailPage: React.FC<IpoDetailPageProps> = ({
           </div>
         ) : (
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            Restated financial statements are not yet published on InvestorGain for this issue.
+            Restated financial statements will appear once filed in the RHP or synthesized by PredictX AI Research.
           </p>
         )}
 
-        {(igData?.kpis || igData?.valuation) && (
+        {(ipoDetail?.kpis || ipoDetail?.valuation) && (
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 pt-3 border-t border-slate-100 dark:border-slate-800">
-            {igData.kpis && igData.kpis.rows.length > 0 && (
+            {ipoDetail.kpis && ipoDetail.kpis.rows.length > 0 && (
               <div className="space-y-2">
                 <h3 className="text-xs font-bold text-slate-800 dark:text-slate-100">
-                  Key Performance Indicators (KPIs)
+                  Shareholding Pattern (Pre-Offer vs Post-Offer)
                 </h3>
                 <div className="overflow-x-auto">
                   <table className="w-full text-xs">
                     <thead>
                       <tr className="text-left text-slate-500 dark:text-slate-400 border-b border-slate-100 dark:border-slate-800">
-                        {igData.kpis.headers.map((h, i) => (
+                        {ipoDetail.kpis.headers.map((h, i) => (
                           <th key={i} className={`py-2 px-2 font-semibold ${i > 0 ? 'text-right' : 'pl-0'}`}>
                             {h}
                           </th>
@@ -928,7 +931,7 @@ export const IpoDetailPage: React.FC<IpoDetailPageProps> = ({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                      {igData.kpis.rows.map((row, rIdx) => (
+                      {ipoDetail.kpis.rows.map((row, rIdx) => (
                         <tr key={rIdx}>
                           {row.map((cell, cIdx) => (
                             <td
@@ -950,16 +953,16 @@ export const IpoDetailPage: React.FC<IpoDetailPageProps> = ({
               </div>
             )}
 
-            {igData.valuation && igData.valuation.rows.length > 0 && (
+            {ipoDetail.valuation && ipoDetail.valuation.rows.length > 0 && (
               <div className="space-y-2">
                 <h3 className="text-xs font-bold text-slate-800 dark:text-slate-100">
-                  Pre-IPO vs Post-IPO Valuation
+                  Fresh Issue vs Offer for Sale (OFS) Breakdown
                 </h3>
                 <div className="overflow-x-auto">
                   <table className="w-full text-xs">
                     <thead>
                       <tr className="text-left text-slate-500 dark:text-slate-400 border-b border-slate-100 dark:border-slate-800">
-                        {igData.valuation.headers.map((h, i) => (
+                        {ipoDetail.valuation.headers.map((h, i) => (
                           <th key={i} className={`py-2 px-2 font-semibold ${i > 0 ? 'text-right' : 'pl-0'}`}>
                             {h}
                           </th>
@@ -967,7 +970,7 @@ export const IpoDetailPage: React.FC<IpoDetailPageProps> = ({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                      {igData.valuation.rows.map((row, rIdx) => (
+                      {ipoDetail.valuation.rows.map((row, rIdx) => (
                         <tr key={rIdx}>
                           {row.map((cell, cIdx) => (
                             <td
@@ -993,7 +996,7 @@ export const IpoDetailPage: React.FC<IpoDetailPageProps> = ({
       </section>
 
       <section
-        id="ig-peers"
+        id="ipo-peers"
         className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 space-y-3 scroll-mt-20"
       >
         <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-100 dark:border-slate-800">
@@ -1002,13 +1005,13 @@ export const IpoDetailPage: React.FC<IpoDetailPageProps> = ({
             <span>{resolvedIpo.name} Peer Comparison</span>
           </h2>
           <span className="text-[11px] text-slate-500 dark:text-slate-400">
-            {igData?.peers && igData.peers.length > 0
-              ? 'From DRHP / RHP via InvestorGain.com'
-              : 'Listed NSE/BSE Industry Peers'}
+            {ipoDetail?.peers && ipoDetail.peers.length > 0
+              ? 'DRHP / RHP Disclosed Peers'
+              : 'Listed NSE / BSE Industry Peers'}
           </span>
         </div>
 
-        {igData?.peers && igData.peers.length > 0 ? (
+        {ipoDetail?.peers && ipoDetail.peers.length > 0 ? (
           <div className="overflow-x-auto">
             <table className="w-full text-xs">
               <thead>
@@ -1022,7 +1025,7 @@ export const IpoDetailPage: React.FC<IpoDetailPageProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                {igData.peers.map((peer, pIdx) => (
+                {ipoDetail.peers.map((peer, pIdx) => (
                   <tr
                     key={pIdx}
                     className={
@@ -1100,13 +1103,13 @@ export const IpoDetailPage: React.FC<IpoDetailPageProps> = ({
           <p className="text-xs text-slate-500 dark:text-slate-400">
             {aiLoading
               ? 'Loading listed peer comparison...'
-              : 'DRHP peer comparison table is not yet disclosed on InvestorGain for this issue.'}
+              : 'DRHP peer comparison table is not yet disclosed for this issue.'}
           </p>
         )}
       </section>
 
       <section
-        id="ig-objectives"
+        id="ipo-objectives"
         className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 space-y-3 scroll-mt-20"
       >
         <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-100 dark:border-slate-800">
@@ -1117,16 +1120,16 @@ export const IpoDetailPage: React.FC<IpoDetailPageProps> = ({
           <span className="text-[11px] text-slate-500 dark:text-slate-400">Use of Net Proceeds</span>
         </div>
 
-        {igData?.objectives && igData.objectives.rows.length > 0 ? (
+        {ipoDetail?.objectives && ipoDetail.objectives.rows.length > 0 ? (
           <div className="overflow-x-auto">
             <table className="w-full text-xs">
               <thead>
                 <tr className="text-left text-slate-500 dark:text-slate-400 border-b border-slate-100 dark:border-slate-800">
-                  {igData.objectives.headers.map((h, i) => (
+                  {ipoDetail.objectives.headers.map((h, i) => (
                     <th
                       key={i}
                       className={`py-2 px-2 font-semibold ${
-                        i === igData.objectives!.headers.length - 1 ? 'text-right' : i === 0 ? 'pl-0' : ''
+                        i === ipoDetail.objectives!.headers.length - 1 ? 'text-right' : i === 0 ? 'pl-0' : ''
                       }`}
                     >
                       {h}
@@ -1135,7 +1138,7 @@ export const IpoDetailPage: React.FC<IpoDetailPageProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                {igData.objectives.rows.map((row, rIdx) => (
+                {ipoDetail.objectives.rows.map((row, rIdx) => (
                   <tr key={rIdx}>
                     {row.map((cell, cIdx) => (
                       <td
@@ -1144,7 +1147,7 @@ export const IpoDetailPage: React.FC<IpoDetailPageProps> = ({
                           cIdx === row.length - 1
                             ? 'text-right font-mono tabular-nums font-bold text-slate-900 dark:text-white'
                             : cIdx === 0
-                              ? 'pl-0 font-mono text-slate-500 dark:text-slate-400'
+                              ? 'pl-0 text-slate-800 dark:text-slate-100 font-medium'
                               : 'text-slate-800 dark:text-slate-100 font-medium'
                         }`}
                       >
@@ -1170,7 +1173,7 @@ export const IpoDetailPage: React.FC<IpoDetailPageProps> = ({
       </section>
 
       <section
-        id="ig-analysis"
+        id="ipo-analysis"
         className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 space-y-5 scroll-mt-20"
       >
         <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-100 dark:border-slate-800">
@@ -1179,15 +1182,15 @@ export const IpoDetailPage: React.FC<IpoDetailPageProps> = ({
             <span>About Company, Key Positives / Negatives &amp; Bull vs Bear Case</span>
           </h2>
           <div className="flex items-center gap-2 text-[11px] text-slate-500 dark:text-slate-400">
-            {igData?.about?.incorporated && <span>Incorporated {igData.about.incorporated}</span>}
-            {igData?.about?.incorporated && <span aria-hidden="true">·</span>}
+            {ipoDetail?.about?.incorporated && <span>Incorporated {ipoDetail.about.incorporated}</span>}
+            {ipoDetail?.about?.incorporated && <span aria-hidden="true">·</span>}
             <span>{sectorDisplay}</span>
           </div>
         </div>
 
-        {igData?.about?.paragraphs && igData.about.paragraphs.length > 0 ? (
+        {ipoDetail?.about?.paragraphs && ipoDetail.about.paragraphs.length > 0 ? (
           <div className="space-y-2 text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-            {igData.about.paragraphs.map((p, idx) => (
+            {ipoDetail.about.paragraphs.map((p, idx) => (
               <p key={idx}>{p}</p>
             ))}
           </div>
@@ -1197,7 +1200,7 @@ export const IpoDetailPage: React.FC<IpoDetailPageProps> = ({
           </p>
         ) : null}
 
-        {aiLoading && !aiDetails ? (
+        {aiLoading && !aiDetails && !(ipoDetail?.about?.strengths?.length || ipoDetail?.about?.risks?.length) ? (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4 animate-pulse">
             <div className="h-36 rounded-xl bg-slate-100 dark:bg-slate-800" />
             <div className="h-36 rounded-xl bg-slate-100 dark:bg-slate-800" />
@@ -1328,8 +1331,29 @@ export const IpoDetailPage: React.FC<IpoDetailPageProps> = ({
             )}
           </div>
         ) : (
-          <div className="space-y-2">
-            {(quickPositives?.length || quickNegatives?.length) ? (
+          <div className="space-y-3">
+            {(ipoDetail?.about?.strengths?.length || ipoDetail?.about?.risks?.length) ? (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+                <div className="p-4 rounded-xl border border-emerald-200/80 dark:border-emerald-500/30 bg-emerald-50/40 dark:bg-emerald-950/15 space-y-2">
+                  <div className="flex items-center gap-1.5 font-bold text-emerald-800 dark:text-emerald-300">
+                    <ThumbsUp className="w-3.5 h-3.5" />
+                    <span>DRHP Key Strengths</span>
+                  </div>
+                  <ul className="space-y-1.5 list-disc pl-4 text-slate-700 dark:text-slate-200 leading-relaxed">
+                    {(ipoDetail.about.strengths || []).map((s, i) => <li key={i}>{s}</li>)}
+                  </ul>
+                </div>
+                <div className="p-4 rounded-xl border border-rose-200/80 dark:border-rose-500/30 bg-rose-50/40 dark:bg-rose-950/15 space-y-2">
+                  <div className="flex items-center gap-1.5 font-bold text-rose-800 dark:text-rose-300">
+                    <ThumbsDown className="w-3.5 h-3.5" />
+                    <span>DRHP Key Risks</span>
+                  </div>
+                  <ul className="space-y-1.5 list-disc pl-4 text-slate-700 dark:text-slate-200 leading-relaxed">
+                    {(ipoDetail.about.risks || []).map((r, i) => <li key={i}>{r}</li>)}
+                  </ul>
+                </div>
+              </div>
+            ) : (quickPositives?.length || quickNegatives?.length) ? (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
                 <div className="p-3.5 rounded-xl border border-emerald-200/70 dark:border-emerald-500/30 bg-emerald-50/30 dark:bg-emerald-950/10 space-y-1.5">
                   <div className="font-bold text-emerald-800 dark:text-emerald-300">Quick Positives</div>
@@ -1348,7 +1372,7 @@ export const IpoDetailPage: React.FC<IpoDetailPageProps> = ({
 
             {aiError && (
               <div className="flex items-center justify-between gap-2 text-xs text-amber-700 dark:text-amber-300">
-                <span>AI Positives/Negatives analysis unavailable: {aiError}</span>
+                <span>AI Bull/Bear &amp; deep analysis unavailable: {aiError}</span>
                 <button
                   type="button"
                   onClick={() => onLoadAiDetails(resolvedIpo, true)}
@@ -1363,7 +1387,7 @@ export const IpoDetailPage: React.FC<IpoDetailPageProps> = ({
       </section>
 
       <section
-        id="ig-postlisting"
+        id="ipo-postlisting"
         className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 space-y-3 scroll-mt-20"
       >
         <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-100 dark:border-slate-800">
@@ -1382,16 +1406,16 @@ export const IpoDetailPage: React.FC<IpoDetailPageProps> = ({
       </section>
 
       <section
-        id="ig-registrar"
+        id="ipo-registrar"
         className="grid grid-cols-1 md:grid-cols-2 gap-5 scroll-mt-20"
       >
         <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 space-y-3">
           <h2 className="text-sm font-bold text-slate-900 dark:text-white pb-2 border-b border-slate-100 dark:border-slate-800">
             Book Running Lead Managers
           </h2>
-          {igData?.leadManagers && igData.leadManagers.length > 0 ? (
+          {ipoDetail?.leadManagers && ipoDetail.leadManagers.length > 0 ? (
             <ol className="space-y-1.5 text-xs text-slate-700 dark:text-slate-200 list-decimal pl-5">
-              {igData.leadManagers.map((lm, idx) => (
+              {ipoDetail.leadManagers.map((lm, idx) => (
                 <li key={idx} className="font-medium">{lm}</li>
               ))}
             </ol>
@@ -1408,14 +1432,14 @@ export const IpoDetailPage: React.FC<IpoDetailPageProps> = ({
           <h2 className="text-sm font-bold text-slate-900 dark:text-white pb-2 border-b border-slate-100 dark:border-slate-800">
             IPO Registrar &amp; Allotment Contact
           </h2>
-          {igData?.registrar ? (
+          {ipoDetail?.registrar ? (
             <div className="space-y-1.5 text-xs text-slate-600 dark:text-slate-300">
-              <div className="font-bold text-slate-900 dark:text-white">{igData.registrar.name}</div>
-              {igData.registrar.address && <p>{igData.registrar.address}</p>}
+              <div className="font-bold text-slate-900 dark:text-white">{ipoDetail.registrar.name}</div>
+              {ipoDetail.registrar.address && <p>{ipoDetail.registrar.address}</p>}
               <div className="flex flex-wrap gap-x-4 gap-y-1 pt-1">
-                {igData.registrar.website && (
+                {ipoDetail.registrar.website && (
                   <a
-                    href={igData.registrar.website}
+                    href={ipoDetail.registrar.website}
                     target="_blank"
                     rel="noopener noreferrer"
                     className="inline-flex items-center gap-1 text-blue-600 dark:text-blue-400 hover:underline font-medium"
@@ -1425,16 +1449,16 @@ export const IpoDetailPage: React.FC<IpoDetailPageProps> = ({
                     <ExternalLink className="w-3 h-3" />
                   </a>
                 )}
-                {igData.registrar.phone && (
+                {ipoDetail.registrar.phone && (
                   <span className="inline-flex items-center gap-1 font-mono tabular-nums">
                     <Phone className="w-3.5 h-3.5 text-slate-400" />
-                    <span>{igData.registrar.phone}</span>
+                    <span>{ipoDetail.registrar.phone}</span>
                   </span>
                 )}
-                {igData.registrar.email && (
+                {ipoDetail.registrar.email && (
                   <span className="inline-flex items-center gap-1">
                     <Mail className="w-3.5 h-3.5 text-slate-400" />
-                    <span>{igData.registrar.email}</span>
+                    <span>{ipoDetail.registrar.email}</span>
                   </span>
                 )}
               </div>
@@ -1449,29 +1473,18 @@ export const IpoDetailPage: React.FC<IpoDetailPageProps> = ({
         </div>
       </section>
 
-      {/* Explicit Website Source Attribution Footer */}
       <footer className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/60 text-xs text-slate-600 dark:text-slate-400">
         <div>
-          Official IPO specifications, timeline, lot sizes, share reservation, restated financials, KPIs, DRHP peer comparison, and registrar details are sourced live from{' '}
-          <a
-            href={canonicalSourceUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="font-bold text-slate-900 dark:text-white underline decoration-emerald-500/60 hover:text-emerald-700 dark:hover:text-emerald-400"
-          >
-            InvestorGain.com
-          </a>
-          .
+          PredictX IPO Intelligence Platform — compiled from exchange issue calendars, SEBI DRHP/RHP disclosures, live subscription books, and fundamental peer models.
         </div>
-        <a
-          href={canonicalSourceUrl}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="inline-flex items-center gap-1 font-semibold text-blue-600 dark:text-blue-400 hover:underline whitespace-nowrap shrink-0"
+        <button
+          type="button"
+          onClick={() => onPredict(resolvedIpo)}
+          className="inline-flex items-center gap-1 font-semibold text-blue-600 dark:text-blue-400 hover:underline whitespace-nowrap shrink-0 cursor-pointer"
         >
-          <span>View Original InvestorGain Page</span>
-          <ExternalLink className="w-3.5 h-3.5" />
-        </a>
+          <Calculator className="w-3.5 h-3.5" />
+          <span>Run Listing Gain Predictor</span>
+        </button>
       </footer>
     </div>
   );
