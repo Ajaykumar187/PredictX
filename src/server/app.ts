@@ -466,7 +466,7 @@ apiRouter.get('/stock/quote/:symbol', async (req: Request, res: Response) => {
     }
 
     let ticker = resolveInitialTicker(rawSymbol, marketHint);
-    const cacheKey = `quote_${ticker.toLowerCase()}`;
+    const cacheKey = `quote_v2_${ticker.toLowerCase()}`;
     const cached = getCached(cacheKey);
     if (cached) {
       console.log(`[PredictX Server][Quote] Serving from cache: ${ticker} -> ${cached.latestPrice}`);
@@ -682,31 +682,59 @@ apiRouter.get('/stock/quote/:symbol', async (req: Request, res: Response) => {
     }
 
     const lastBar = bars[bars.length - 1];
-    const prevBar = bars[bars.length - 2] || lastBar;
+    const tz = typeof meta.exchangeTimezoneName === 'string' && meta.exchangeTimezoneName ? meta.exchangeTimezoneName : 'UTC';
+    const toExDate = (epochSec: number) => {
+      try {
+        return new Intl.DateTimeFormat('en-CA', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(epochSec * 1000));
+      } catch {
+        return new Date(epochSec * 1000).toISOString().slice(0, 10);
+      }
+    };
+
+    let prevBar = bars.length >= 2 ? bars[bars.length - 2] : lastBar;
+    if (bars.length >= 2) {
+      const refTs = Number(meta.regularMarketTime) || timestamps[timestamps.length - 1] || 0;
+      const latestDay = refTs > 0 ? toExDate(refTs) : lastBar?.date;
+      if (latestDay) {
+        for (let i = bars.length - 1; i >= 0; i--) {
+          if (bars[i].date < latestDay) {
+            prevBar = bars[i];
+            break;
+          }
+        }
+      }
+    }
 
     const latestPrice = meta.regularMarketPrice !== undefined && meta.regularMarketPrice !== null
       ? Number(meta.regularMarketPrice.toFixed(2))
       : (lastBar ? lastBar.close : 0);
 
+    const metaPrev = Number(meta.regularMarketPreviousClose ?? meta.previousClose);
+    const refPrevClose =
+      Number.isFinite(metaPrev) && metaPrev > 0
+        ? metaPrev
+        : bars.length >= 2 && prevBar && prevBar.close > 0
+          ? prevBar.close
+          : 0;
+
     let change = 0;
     let changePct = 0;
 
-    if (meta.fulldayChange !== undefined && meta.fulldayChange !== null && !isNaN(meta.fulldayChange)) {
+    if (refPrevClose > 0) {
+      change = Number((latestPrice - refPrevClose).toFixed(2));
+      changePct = Number(((change / refPrevClose) * 100).toFixed(2));
+    } else if (meta.fulldayChange !== undefined && meta.fulldayChange !== null && !isNaN(meta.fulldayChange)) {
       change = Number(Number(meta.fulldayChange).toFixed(2));
+      const inferredPrev = latestPrice - change;
+      changePct = inferredPrev > 0 ? Number(((change / inferredPrev) * 100).toFixed(2)) : 0;
     } else if (meta.regularMarketChange !== undefined && meta.regularMarketChange !== null && !isNaN(meta.regularMarketChange)) {
       change = Number(Number(meta.regularMarketChange).toFixed(2));
-    } else if (bars.length >= 2 && prevBar) {
-      change = Number((latestPrice - prevBar.close).toFixed(2));
-    }
-
-    if (meta.regularMarketChangePercent !== undefined && meta.regularMarketChangePercent !== null && !isNaN(meta.regularMarketChangePercent)) {
+      const inferredPrev = latestPrice - change;
+      changePct = inferredPrev > 0 ? Number(((change / inferredPrev) * 100).toFixed(2)) : 0;
+    } else if (meta.regularMarketChangePercent !== undefined && meta.regularMarketChangePercent !== null && !isNaN(meta.regularMarketChangePercent)) {
       changePct = Number(Number(meta.regularMarketChangePercent).toFixed(2));
-    } else if (meta.fulldayChangePercent !== undefined && meta.fulldayChangePercent !== null && !isNaN(meta.fulldayChangePercent)) {
-      changePct = Number(Number(meta.fulldayChangePercent).toFixed(2));
-    } else if (bars.length >= 2 && prevBar && prevBar.close > 0) {
-      changePct = Number(((change / prevBar.close) * 100).toFixed(2));
-    } else if (latestPrice > 0 && (latestPrice - change) > 0) {
-      changePct = Number(((change / (latestPrice - change)) * 100).toFixed(2));
+      const inferredPrev = latestPrice / (1 + changePct / 100);
+      change = Number((latestPrice - inferredPrev).toFixed(2));
     }
 
     const currency = meta.currency || (ticker.endsWith('.NS') || ticker.endsWith('.BO') || ticker.startsWith('^NSE') || ticker.startsWith('^BSE') || ticker.startsWith('^CNX') || ticker === '^INDIAVIX' ? 'INR' : 'USD');

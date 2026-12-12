@@ -1068,8 +1068,33 @@ async function fetchYahooChart(
       const price = safeNum(meta.regularMarketPrice) || lastClose;
       if (!(price > 0)) continue;
 
+      const tz = typeof meta.exchangeTimezoneName === 'string' && meta.exchangeTimezoneName ? meta.exchangeTimezoneName : 'UTC';
+      const toExchangeDate = (epochSec: number): string => {
+        try {
+          return new Intl.DateTimeFormat('en-CA', {
+            timeZone: tz,
+            year: 'numeric',
+            month: '2-digit',
+            day: '2-digit',
+          }).format(new Date(epochSec * 1000));
+        } catch {
+          return new Date(epochSec * 1000).toISOString().slice(0, 10);
+        }
+      };
+
       const metaPrev = safeNum(meta.regularMarketPreviousClose ?? meta.previousClose);
-      const prevBarClose = bars.length >= 2 ? bars[bars.length - 2].close : 0;
+      let prevDayBarClose = 0;
+      if (bars.length >= 2) {
+        const refTs = safeNum(meta.regularMarketTime) || bars[bars.length - 1].time;
+        const latestDay = toExchangeDate(refTs);
+        for (let i = bars.length - 1; i >= 0; i--) {
+          if (toExchangeDate(bars[i].time) < latestDay) {
+            prevDayBarClose = bars[i].close;
+            break;
+          }
+        }
+      }
+
       const hasMetaChange =
         meta.regularMarketChange !== undefined &&
         meta.regularMarketChange !== null &&
@@ -1080,19 +1105,23 @@ async function fetchYahooChart(
         Number.isFinite(Number(meta.regularMarketChangePercent)) &&
         Number(meta.regularMarketChangePercent) > -99;
 
-      let prevClose = metaPrev > 0 ? metaPrev : prevBarClose > 0 ? prevBarClose : safeNum(meta.chartPreviousClose);
+        let prevClose = metaPrev > 0 ? metaPrev : prevDayBarClose > 0 ? prevDayBarClose : 0;
       let change: number;
       let changePct: number;
 
-      if (hasMetaChange) {
+      if (prevClose > 0) {
+        change = price - prevClose;
+        changePct = (change / prevClose) * 100;
+      } else if (hasMetaChange) {
         change = Number(meta.regularMarketChange);
-        if (!(metaPrev > 0)) prevClose = price - change;
-        changePct = hasMetaPct ? Number(meta.regularMarketChangePercent) : prevClose > 0 ? (change / prevClose) * 100 : 0;
+        prevClose = price - change;
+        changePct = prevClose > 0 ? (change / prevClose) * 100 : (hasMetaPct ? Number(meta.regularMarketChangePercent) : 0);
       } else if (hasMetaPct) {
         changePct = Number(meta.regularMarketChangePercent);
         prevClose = price / (1 + changePct / 100);
         change = price - prevClose;
       } else {
+        prevClose = safeNum(meta.chartPreviousClose);
         change = prevClose > 0 ? price - prevClose : 0;
         changePct = prevClose > 0 ? (change / prevClose) * 100 : 0;
       }
@@ -1327,7 +1356,7 @@ export interface GlobalMarketsDeps {
 export function registerGlobalMarkets(router: Router, { getCached, setCache }: GlobalMarketsDeps) {
   router.get('/global/markets', async (req, res) => {
     const force = req.query.force === '1' || req.query.force === 'true';
-    const cacheKey = 'global_markets_overview_v1';
+    const cacheKey = 'global_markets_overview_v2';
     if (!force) {
       const cached = getCached(cacheKey, 15 * 1000);
       if (cached) return res.json(cached);
@@ -1463,7 +1492,7 @@ export function registerGlobalMarkets(router: Router, { getCached, setCache }: G
     const compareDef = rawCompare && rawCompare !== def.id ? MARKET_BY_ID.get(rawCompare) || null : null;
     const force = req.query.force === '1' || req.query.force === 'true';
 
-    const cacheKey = `global_detail_${def.id}_${rangeKey}_${compareDef?.id || 'none'}`;
+    const cacheKey = `global_detail_v2_${def.id}_${rangeKey}_${compareDef?.id || 'none'}`;
     if (!force) {
       const hit = getCached(cacheKey, 25 * 1000);
       if (hit) return res.json(hit);
@@ -1526,17 +1555,26 @@ export function registerGlobalMarkets(router: Router, { getCached, setCache }: G
         });
       }
 
+      const dailyQuoteSrc =
+        rangeKey === '1D' || rangeKey === '5D'
+          ? (activeChart || resolvedYearly)!
+          : (resolvedYearly || activeChart)!;
+      const quotePrice = primary.price > 0 ? primary.price : dailyQuoteSrc.price;
+      const quotePrevClose = dailyQuoteSrc.prevClose > 0 ? dailyQuoteSrc.prevClose : primary.prevClose;
+      const quoteChange = quotePrevClose > 0 ? r4(quotePrice - quotePrevClose) : dailyQuoteSrc.change;
+      const quoteChangePct = quotePrevClose > 0 ? r2(((quotePrice - quotePrevClose) / quotePrevClose) * 100) : dailyQuoteSrc.changePct;
+
       const bars = activeChart?.bars || [];
       const closes = bars.map((b) => b.close);
       const sma20Arr = rangeKey === '1D' ? closes.map(() => null) : computeSMA(closes, 20);
       const sma50Arr = rangeKey === '1D' ? closes.map(() => null) : computeSMA(closes, 50);
 
       const baseClose =
-        rangeKey === '1D' && primary.prevClose > 0
-          ? primary.prevClose
+        rangeKey === '1D' && quotePrevClose > 0
+          ? quotePrevClose
           : bars.length > 0
             ? bars[0].close
-            : primary.price;
+            : quotePrice;
 
       const compBars = compareChart?.bars || [];
       const compBaseClose =
@@ -1590,7 +1628,7 @@ export function registerGlobalMarkets(router: Router, { getCached, setCache }: G
       const latestPrice = primary.price;
 
       const performance = {
-        '1D': primary.changePct,
+        '1D': quoteChangePct,
         '1W': computeHorizonReturn(dailyBars, latestPrice, 7),
         '1M': computeHorizonReturn(dailyBars, latestPrice, 30),
         '3M': computeHorizonReturn(dailyBars, latestPrice, 90),
@@ -1691,14 +1729,14 @@ export function registerGlobalMarkets(router: Router, { getCached, setCache }: G
           localTime: session.localTime,
         },
         quote: {
-          price: primary.price,
-          change: primary.change,
-          changePct: primary.changePct,
-          open: primary.open,
-          high: primary.high,
-          low: primary.low,
-          prevClose: primary.prevClose,
-          volume: primary.volume,
+          price: quotePrice,
+          change: quoteChange,
+          changePct: quoteChangePct,
+          open: dailyQuoteSrc.open || primary.open,
+          high: dailyQuoteSrc.high || primary.high,
+          low: dailyQuoteSrc.low || primary.low,
+          prevClose: quotePrevClose,
+          volume: dailyQuoteSrc.volume || primary.volume,
           high52: r4(high52),
           low52: r4(low52),
           distFrom52HighPct,
@@ -1949,7 +1987,6 @@ export function registerGlobalMarkets(router: Router, { getCached, setCache }: G
           chart && chart.price > 0 && (!nseLatest || (yahooIsoDate && yahooIsoDate > nseLatest.isoDate))
         );
 
-        // Pick reference archive rows for 5D (5 trading sessions back) and 1M (~21 trading sessions back)
         const ref5Idx = useLiveYahooIntraday
           ? Math.min(4, archiveDays.length - 1)
           : Math.min(5, archiveDays.length - 1);

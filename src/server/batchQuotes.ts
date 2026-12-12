@@ -45,27 +45,63 @@ async function yahooQuote(symbol: string, market: string): Promise<BatchQuote | 
       const price = num(m?.regularMarketPrice);
       if (!(price > 0)) continue;
 
-      // Compute accurate, consistent 1-day prevClose, change, and changePct
+      const timestamps: number[] = Array.isArray(result?.timestamp) ? result.timestamp : [];
       const rawCloses: any[] = result?.indicators?.quote?.[0]?.close || [];
-      const validCloses = rawCloses.filter((c): c is number => typeof c === 'number' && Number.isFinite(c) && c > 0);
-      const prevBarClose = validCloses.length >= 2 ? validCloses[validCloses.length - 2] : 0;
+      const tz = typeof m?.exchangeTimezoneName === 'string' && m.exchangeTimezoneName ? m.exchangeTimezoneName : 'UTC';
+      const toExDate = (epochSec: number) => {
+        try {
+          return new Intl.DateTimeFormat('en-CA', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(epochSec * 1000));
+        } catch {
+          return new Date(epochSec * 1000).toISOString().slice(0, 10);
+        }
+      };
+
+      const datedCloses: Array<{ ts: number; close: number }> = [];
+      for (let i = 0; i < rawCloses.length; i++) {
+        const c = rawCloses[i];
+        if (typeof c === 'number' && Number.isFinite(c) && c > 0) {
+          datedCloses.push({ ts: timestamps[i] || 0, close: c });
+        }
+      }
+
+      let prevDayClose = 0;
+      if (datedCloses.length >= 2) {
+        const refTs = num(m?.regularMarketTime) || datedCloses[datedCloses.length - 1].ts;
+        const latestDay = refTs > 0 ? toExDate(refTs) : '';
+        if (latestDay) {
+          for (let i = datedCloses.length - 1; i >= 0; i--) {
+            if (datedCloses[i].ts > 0 && toExDate(datedCloses[i].ts) < latestDay) {
+              prevDayClose = datedCloses[i].close;
+              break;
+            }
+          }
+        }
+        if (!(prevDayClose > 0)) {
+          prevDayClose = datedCloses[datedCloses.length - 2].close;
+        }
+      }
+
       const metaPrev = num(m?.regularMarketPreviousClose ?? m?.previousClose);
       const hasMetaChange = m?.regularMarketChange !== undefined && m?.regularMarketChange !== null && Number.isFinite(Number(m.regularMarketChange));
       const hasMetaPct = m?.regularMarketChangePercent !== undefined && m?.regularMarketChangePercent !== null && Number.isFinite(Number(m.regularMarketChangePercent)) && Number(m.regularMarketChangePercent) > -99;
 
-      let prev = metaPrev > 0 ? metaPrev : (prevBarClose > 0 ? prevBarClose : num(m?.chartPreviousClose));
+      let prev = metaPrev > 0 ? metaPrev : (prevDayClose > 0 ? prevDayClose : 0);
       let rawChange: number;
       let changePct: number;
 
-      if (hasMetaChange) {
+      if (prev > 0) {
+        rawChange = price - prev;
+        changePct = (rawChange / prev) * 100;
+      } else if (hasMetaChange) {
         rawChange = Number(m.regularMarketChange);
-        if (!(metaPrev > 0)) prev = price - rawChange;
-        changePct = hasMetaPct ? Number(m.regularMarketChangePercent) : (prev > 0 ? (rawChange / prev) * 100 : 0);
+        prev = price - rawChange;
+        changePct = prev > 0 ? (rawChange / prev) * 100 : (hasMetaPct ? Number(m.regularMarketChangePercent) : 0);
       } else if (hasMetaPct) {
         changePct = Number(m.regularMarketChangePercent);
         prev = price / (1 + changePct / 100);
         rawChange = price - prev;
       } else {
+        prev = num(m?.chartPreviousClose);
         rawChange = prev > 0 ? price - prev : 0;
         changePct = prev > 0 ? (rawChange / prev) * 100 : 0;
       }

@@ -54,6 +54,17 @@ function getPriceDecimals(id: string, currency: string): number {
   return 2;
 }
 
+const PRICED_ASSET_IDS = new Set([
+  'gold',
+  'silver',
+  'wti',
+  'brent',
+  'natgas',
+  'copper',
+  'usdinr',
+  'eurusd',
+]);
+
 function fmtMarketPrice(val: number | null | undefined, id: string, currency: string, currencySymbol: string): string {
   if (val === null || val === undefined || !Number.isFinite(val) || val <= 0) return '—';
   const decimals = getPriceDecimals(id, currency);
@@ -62,7 +73,7 @@ function fmtMarketPrice(val: number | null | undefined, id: string, currency: st
     maximumFractionDigits: decimals,
   });
   if (currency === '%') return `${formatted}%`;
-  if (currencySymbol && (currency === 'USD' || currency === 'INR' || currency === 'EUR' || currency === 'GBP')) {
+  if (PRICED_ASSET_IDS.has(id) && currencySymbol) {
     return `${currencySymbol}${formatted}`;
   }
   return formatted;

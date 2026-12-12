@@ -73,10 +73,21 @@ function fmtMarketValue(m: GlobalMarketOverviewItem): string {
     maximumFractionDigits: decimals,
   });
   if (m.currency === '%') return `${num}%`;
-  if (m.currencySymbol && (m.currency === 'USD' || m.currency === 'INR')) {
+  const isPricedAsset = m.region === 'Commodities' || m.id === 'usdinr' || m.id === 'eurusd';
+  if (isPricedAsset && m.currencySymbol) {
     return `${m.currencySymbol}${num}`;
   }
   return num;
+}
+
+function fmtMarketChange(m: GlobalMarketOverviewItem): string {
+  const decimals = m.id === 'eurusd' || m.id === 'usdinr' ? 4 : m.id === 'us10y' ? 3 : 2;
+  const sign = m.change >= 0 ? '+' : '-';
+  const absVal = Math.abs(m.change).toLocaleString('en-US', {
+    minimumFractionDigits: decimals,
+    maximumFractionDigits: decimals,
+  });
+  return `${sign}${absVal}`;
 }
 
 const nowTime = () =>
@@ -558,13 +569,13 @@ export const GlobalMarketsPage: React.FC<GlobalMarketsPageProps> = ({ onSelectSt
                         {m.available ? (
                           <>
                             {isPos ? (
-                              <ArrowUpRight className="w-3.5 h-3.5" />
+                              <ArrowUpRight className="w-3.5 h-3.5 shrink-0" />
                             ) : (
-                              <ArrowDownRight className="w-3.5 h-3.5" />
+                              <ArrowDownRight className="w-3.5 h-3.5 shrink-0" />
                             )}
                             <span>
-                              {isPos ? '+' : ''}
-                              {m.changePct.toFixed(2)}%
+                              {fmtMarketChange(m)} ({isPos ? '+' : ''}
+                              {m.changePct.toFixed(2)}%)
                             </span>
                           </>
                         ) : (

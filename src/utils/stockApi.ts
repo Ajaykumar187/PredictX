@@ -165,23 +165,28 @@ export async function fetchLiveQuote(symbol: string, marketHint?: MarketType): P
           const prevBar = bars[bars.length - 2] || lastBar;
           const latestPrice = meta.regularMarketPrice ?? lastBar.close;
 
+          const metaPrev = Number(meta.regularMarketPreviousClose ?? meta.previousClose);
+          const refPrevClose =
+            Number.isFinite(metaPrev) && metaPrev > 0
+              ? metaPrev
+              : bars.length >= 2 && prevBar && prevBar.close > 0
+                ? prevBar.close
+                : 0;
+
           let change = 0;
           let changePct = 0;
 
-          if (meta.fulldayChange !== undefined && meta.fulldayChange !== null && !isNaN(meta.fulldayChange)) {
-            change = Number(Number(meta.fulldayChange).toFixed(2));
+          if (refPrevClose > 0) {
+            change = Number((latestPrice - refPrevClose).toFixed(2));
+            changePct = Number(((change / refPrevClose) * 100).toFixed(2));
           } else if (meta.regularMarketChange !== undefined && meta.regularMarketChange !== null && !isNaN(meta.regularMarketChange)) {
             change = Number(Number(meta.regularMarketChange).toFixed(2));
-          } else if (bars.length >= 2 && prevBar) {
-            change = Number((latestPrice - prevBar.close).toFixed(2));
-          }
-
-          if (meta.regularMarketChangePercent !== undefined && meta.regularMarketChangePercent !== null && !isNaN(meta.regularMarketChangePercent)) {
+            const inferredPrev = latestPrice - change;
+            changePct = inferredPrev > 0 ? Number(((change / inferredPrev) * 100).toFixed(2)) : 0;
+          } else if (meta.regularMarketChangePercent !== undefined && meta.regularMarketChangePercent !== null && !isNaN(meta.regularMarketChangePercent)) {
             changePct = Number(Number(meta.regularMarketChangePercent).toFixed(2));
-          } else if (meta.fulldayChangePercent !== undefined && meta.fulldayChangePercent !== null && !isNaN(meta.fulldayChangePercent)) {
-            changePct = Number(Number(meta.fulldayChangePercent).toFixed(2));
-          } else if (bars.length >= 2 && prevBar && prevBar.close > 0) {
-            changePct = Number(((change / prevBar.close) * 100).toFixed(2));
+            const inferredPrev = latestPrice / (1 + changePct / 100);
+            change = Number((latestPrice - inferredPrev).toFixed(2));
           }
 
           const curr = meta.currency || (resolvedTicker.endsWith('.NS') ? 'INR' : 'USD');
