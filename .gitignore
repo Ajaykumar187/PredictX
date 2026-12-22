@@ -1,0 +1,20 @@
+# secrets
+.env
+!.env.example
+
+# dependencies / build output
+node_modules
+dist
+coverage
+
+# runtime data
+.predictx-data/
+logs/
+
+# large generated source file (re-create with `npm run build:angel-map`)
+/data/OpenAPIScripMaster.json
+
+# misc
+__pycache__/
+*.pyc
+.DS_Store
