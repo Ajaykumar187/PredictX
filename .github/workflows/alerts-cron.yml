@@ -1,0 +1,27 @@
+name: PredictX Background Alerts Check
+
+on:
+  schedule:
+    - cron: '*/15 3-10 * * 1-5'
+  workflow_dispatch:
+
+jobs:
+  trigger-alerts-check:
+    name: Ping /api/alerts/check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Run background alert check if APP_URL secret is set
+        env:
+          APP_URL: ${{ secrets.APP_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+        run: |
+          if [ -z "$APP_URL" ]; then
+            echo "APP_URL repository secret is not configured; skipping external cron ping."
+            exit 0
+          fi
+          TARGET="${APP_URL%/}/api/alerts/check"
+          if [ -n "$CRON_SECRET" ]; then
+            curl -fsS -H "Authorization: Bearer $CRON_SECRET" "$TARGET"
+          else
+            curl -fsS "$TARGET"
+          fi
